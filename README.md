@@ -56,6 +56,8 @@ skillctl commit --push          # 提交新增/删除/修改的技能并推送�
 
 约定：技能目录固定为 `skills/<name>`，lock 在仓库根；`update`/`sync` 只改工作区，只有 `commit` 会提交，且默认需要确认。
 
+从零建一个技能仓库（含目录约定、`add` 收录、新机器接入、日常维护清单）见 [docs/repo-setup.md](docs/repo-setup.md)。
+
 ## 命令
 
 | 命令 | 作用 |
@@ -93,7 +95,9 @@ link_all = true            # true: 链 skills/ 下所有技能；false: 只链 l
 
 ## 文档
 
-完整说明见 [docs/usage.md](docs/usage.md)：lock 格式、三方合并细节、镜像缓存、已知限制。
+- [docs/repo-setup.md](docs/repo-setup.md)：把一个仓库配置成 skillctl 技能仓库（从零到新机器接入）
+- [docs/usage.md](docs/usage.md)：lock 格式、三方合并细节、镜像缓存、已知限制
+- [docs/dws.md](docs/dws.md)：可选集成，把官方技能交给 dws 管理
 
 ## 开发
 

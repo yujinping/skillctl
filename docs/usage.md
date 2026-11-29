@@ -14,6 +14,8 @@
 | 上游来源 | 任意 git remote（GitHub / Gitee / file://） | 限 skills.sh 生态 |
 | 运行时 | 单个 Go 二进制 | Node.js |
 
+目录怎么从零搭起来，见 [repo-setup.md](repo-setup.md)；本文件讲字段与命令细节。
+
 ## 目录约定
 
 ```
