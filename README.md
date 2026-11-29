@@ -15,6 +15,8 @@
   多个来源，`add` 时各自登记。
 - **本地改动不丢**：`update` 发现工作区被改过默认拒绝；确需合并时 `--merge` 做三方合并
   （base = pin、ours = 工作区、theirs = 上游新版本），冲突留在文件里由你决定。
+- **改动能回流**：新增、删除、修改过的技能会被 `commit` 识别，确认后提交（`--push` 再推远端）；
+  删除的技能同时从 lock 移除，不会被下次 `sync` 复活。
 - **一条命令装好一台机器**：`skillctl sync` 按 lock 补齐缺失技能、在 `~/.agents/skills`
   建好软链；新电脑/服务器上 clone 完直接跑，之后在**任意目录**执行都能找到仓库。
 - **安装描述可入库**：`config/skillctl/config.toml` 跟仓库一起走，安装目录、链哪些技能都能固定下来。
@@ -49,9 +51,10 @@ skillctl update handoff --merge # 三方合并 base=pin / ours=工作区 / their
 skillctl check                  # CI / pre-commit：有更新退出 1
 skillctl verify                 # 不联网：frontmatter、目录、安装软链
 skillctl sync                   # 按 lock 补齐技能 + 建安装软链
+skillctl commit --push          # 提交新增/删除/修改的技能并推送（需确认）
 ```
 
-约定：技能目录固定为 `skills/<name>`，lock 在仓库根；工具只改工作区，不 commit、不 push。
+约定：技能目录固定为 `skills/<name>`，lock 在仓库根；`update`/`sync` 只改工作区，只有 `commit` 会提交，且默认需要确认。
 
 ## 命令
 
@@ -63,6 +66,7 @@ skillctl sync                   # 按 lock 补齐技能 + 建安装软链
 | `add` | 登记上游；`--existing` 只登记已有目录；`--commit` 跟踪分支但 pin 到指定版本 |
 | `verify` | 本地校验 frontmatter、name 一致性、description 长度、`~/.agents/skills` 软链 |
 | `sync` | 按 lock 补齐缺失技能、建/修安装软链；`--force` 把整目录软链迁移成真实目录 |
+| `commit` | 只提交 `skills/` 与 lock 的变更；`--push` 推送；默认逐条确认 |
 
 所有命令支持 `--root DIR`；`status`、`check`、`sync` 支持 `--json`。退出码：`0` 正常，`1` 有更新或拒绝执行，`2` 参数/网络/仓库错误。
 
@@ -71,6 +75,7 @@ skillctl sync                   # 按 lock 补齐技能 + 建安装软链
 `skillctl sync` 读仓库里的 `config/skillctl/config.toml`，把 clone 下来的仓库变成这台机器可用的技能安装：
 按 lock 补齐缺失目录、给 `~/.agents/skills` 建软链。
 新机器只需：装 `skillctl` → clone 技能仓库 → `skillctl sync`；之后在任意目录执行都可以，`sync` 会从安装目录反推仓库根。
+本机新增或删除了技能，用 `skillctl commit --push` 把变更送回技能仓库，其他机器下次 `sync` 就能拿到。
 
 ```toml
 [install]

@@ -140,12 +140,14 @@ skillctl sync                     # 读仓库里的 config/skillctl/config.toml
 skillctl sync --dry-run           # 只打印计划
 skillctl sync --force             # 把 ~/.agents/skills 整目录软链迁移成真实目录
 skillctl sync --no-dws            # 本次忽略 [dws] 段，全部按仓库副本链接
+skillctl sync --commit --push     # 同步后把 skills/ 的变更提交并推送（需确认）
 ```
 
 `sync` 负责把「已经 clone 下来的仓库」变成「这台机器上可用的技能安装」。不在仓库目录里也能执行：
 当前目录向上找不到 `skills.lock.json` 时，会从 `~/.agents/skills`（整目录软链或逐技能软链）反推出仓库根。
 
 1. 按 `skills.lock.json` 补齐缺失的技能目录（用 pin 的 commit 做 `git archive`，不查上游、不改 lock）；
+   本地已经删除（git 状态为 D）的技能视为主动下线：移出 lock，不复活；
 2. 确保安装目录可用（默认 `~/.agents/skills`）；
 3. 逐个技能建软链到仓库 `skills/<name>`，只建/修软链，不覆盖真实目录。
 
@@ -161,6 +163,26 @@ link_all = true            # true: 链接 skills/ 下所有含 SKILL.md 的目�
 ```
 
 新机器一条命令的流程：装 `skillctl` → `git clone` 仓库 → `skillctl sync`。
+
+### commit
+
+```bash
+skillctl commit                  # 看清单 -> 确认 -> 提交
+skillctl commit --push           # 提交后推送到当前分支的上游
+skillctl commit --yes            # 非交互环境跳过确认
+```
+
+只处理 `skills/` 和 `skills.lock.json`，其他文件（README、配置等）列出来但不提交：
+
+- 新增的技能目录 -> `git add`；
+- 删除的技能目录 -> 提交删除，并把同名 lock 条目一起移除；
+- 修改 -> 按技能汇总文件数。
+
+提交消息固定为 `chore(skills): 同步本机技能变更（+N -M ~K）`，正文列出新增/删除/修改的技能名。
+有未完成的合并/变基或未解决的冲突时拒绝提交；非交互环境（stdin 读到 EOF）需要显式 `--yes`。
+
+`sync` 结束时如果发现 `skills/` 有变更，会打印一行提示；`sync --commit` 等价于 sync 完立即执行一次 commit，
+`--push` 一并推送。
 
 ### verify
 

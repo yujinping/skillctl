@@ -176,6 +176,50 @@ say "12. version 输出正式版本号"
 grep -Eq '^skillctl [0-9]+\.[0-9]+\.[0-9]+$' "$WORK/out.txt" ||
 	fail "version 不是正式版本号：$(cat "$WORK/out.txt")"
 
+say "13. commit 提交新增/删除并推送"
+CR="$WORK/crepo"
+CB="$WORK/cremote.git"
+mkdir -p "$CR/skills/alpha"
+git init -q --bare "$CB"
+git --git-dir="$CB" symbolic-ref HEAD refs/heads/main
+(
+	cd "$CR"
+	git init -q -b main
+	git config user.email e2e@test.local
+	git config user.name e2e
+	git remote add origin "$CB"
+	printf '{"version":1,"skills":[]}\n' >skills.lock.json
+	cat >skills/alpha/SKILL.md <<'EOF'
+---
+name: alpha
+description: alpha skill.
+---
+EOF
+	git add -A
+	git commit -qm init
+	git push -qu origin main
+)
+mkdir -p "$CR/skills/beta"
+cat >"$CR/skills/beta/SKILL.md" <<'EOF'
+---
+name: beta
+description: beta skill.
+---
+EOF
+rm -rf "$CR/skills/alpha"
+expect 0 "$BIN" commit --root "$CR" --push --yes
+[ -f "$CR/skills/beta/SKILL.md" ] || fail "commit 后 beta 不见了"
+[ -e "$CR/skills/alpha" ] && fail "commit 后 alpha 应被删除"
+git --git-dir="$CB" log --oneline | grep -q "同步本机技能变更" || fail "commit 未推送到远端"
+[ -z "$(cd "$CR" && git status --porcelain)" ] || fail "commit 后工作区不干净"
+
+say "14. 非交互环境 commit 需要 --yes"
+mkdir -p "$CR/skills/gamma"
+printf -- '---\nname: gamma\ndescription: gamma skill.\n---\n' >"$CR/skills/gamma/SKILL.md"
+"$BIN" commit --root "$CR" </dev/null >"$WORK/out.txt" 2>&1
+[ $? -eq 2 ] || fail "非交互 commit 应退出 2"
+grep -q "未获得确认" "$WORK/out.txt" || fail "非交互 commit 未提示 --yes"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"

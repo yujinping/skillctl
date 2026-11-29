@@ -9,7 +9,7 @@ import (
 
 // version 是默认版本号，须与最新 git tag 一致：go install 不经 ldflags，用的就是它；
 // make / CI 构建时再用 -ldflags -X main.version=... 覆盖。
-var version = "0.1.5"
+var version = "0.1.6"
 
 const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检测、三方合并）
 
@@ -18,7 +18,8 @@ const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检�
   skillctl check   [--json] [--strict] [技能...]
   skillctl update  [--merge] [--dry-run] [--to REF] [技能...]
   skillctl add     <技能> --repo URL [--ref main] [--commit REF] [--path DIR] [--existing] [--force]
-  skillctl sync    [--config FILE] [--dry-run] [--force] [--no-dws] [--no-link]
+  skillctl sync    [--config FILE] [--dry-run] [--force] [--no-dws] [--no-link] [--commit] [--push] [--yes]
+  skillctl commit  [--push] [--yes] [--json]
   skillctl verify  [--json]
   skillctl version
 
@@ -30,6 +31,7 @@ const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检�
   status/check 只读；update 只改工作区，不 commit、不 push。
   update 默认拒绝覆盖本地改动，加 --merge 才做三方合并。
   sync 按 lock 补齐文件、建安装软链，并按 config/skillctl/config.toml 调 dws 装官方技能。
+  commit 只把 skills/ 与 skills.lock.json 的变更提交（--push 才推送），提交前默认要求确认。
 `
 
 func main() {
@@ -53,6 +55,8 @@ func run(args []string) int {
 		return cmdAdd(rest)
 	case "sync":
 		return cmdSync(rest)
+	case "commit":
+		return cmdCommit(rest)
 	case "verify":
 		return cmdVerify(rest)
 	case "version", "-v", "--version":

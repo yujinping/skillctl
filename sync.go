@@ -35,8 +35,17 @@ func cmdSync(args []string) int {
 	force := fs.Bool("force", false, "把整目录软链迁移为真实目录，以便交给 dws 管理")
 	noDWS := fs.Bool("no-dws", false, "跳过 dws 官方技能安装")
 	noLink := fs.Bool("no-link", false, "只补齐技能文件，不建安装软链")
+	commitFlag := fs.Bool("commit", false, "把 skills/ 下的本地变更提交（需确认）")
+	pushFlag := fs.Bool("push", false, "提交后推送到上游（需同时 --commit）")
+	yesFlag := fs.Bool("yes", false, "跳过提交确认")
 	if !parseOrFail(fs, args) {
 		return 2
+	}
+	if *pushFlag && !*commitFlag {
+		return fail(fmt.Errorf("--push 需要同时加 --commit"))
+	}
+	if *commitFlag && *dry {
+		return fail(fmt.Errorf("--commit 不能与 --dry-run 同用"))
 	}
 	a, err := newApp(*root)
 	if err != nil {
@@ -68,6 +77,15 @@ func cmdSync(args []string) int {
 		}
 	}
 
+	// 0.5 已被本地删除（git 里是 D）的技能视为主动下线：移出 lock，不按 lock 复活。
+	deleted := map[string]bool{}
+	if p, perr := collectGitPlan(a.root); perr == nil {
+		for _, it := range p.Deleted {
+			deleted[it.Name] = true
+		}
+	}
+	unpinned := false
+
 	// 1. 按 lock 补齐缺失的技能文件；不改已有工作区。
 	for i := range a.lock.Skills {
 		e := a.lock.Skills[i]
@@ -78,6 +96,14 @@ func cmdSync(args []string) int {
 			} else {
 				results = append(results, syncResult{Name: e.Name, Action: "unchanged"})
 			}
+			continue
+		}
+		if deleted[e.Name] {
+			if !*dry {
+				a.unpin(e.Name)
+				unpinned = true
+			}
+			results = append(results, syncResult{e.Name, "unpinned", "本地已删除，从 lock 移除"})
 			continue
 		}
 		if *dry {
@@ -93,6 +119,12 @@ func cmdSync(args []string) int {
 		}
 		results = append(results, syncResult{e.Name, "fetched", label(e.Commit, e.Tag)})
 		fetched++
+	}
+
+	if unpinned && !*dry {
+		if err := a.saveLock(); err != nil {
+			return fail(err)
+		}
 	}
 
 	// 2-5. 安装目录、dws、软链；--no-link 时只补齐文件，完全不碰安装目录。
@@ -163,6 +195,16 @@ func cmdSync(args []string) int {
 		}
 	}
 
+	var commitSHA string
+	var pushed bool
+	if *commitFlag && *jsonOut {
+		var cerr error
+		_, commitSHA, pushed, cerr = commitSkills(a, *pushFlag, *yesFlag, true)
+		if cerr != nil {
+			return fail(cerr)
+		}
+	}
+
 	if *jsonOut {
 		printJSON(struct {
 			Root       string       `json:"root"`
@@ -175,7 +217,9 @@ func cmdSync(args []string) int {
 			Conflicts  int          `json:"conflicts"`
 			Skills     []syncResult `json:"skills"`
 			DWS        *dwsRun      `json:"dws,omitempty"`
-		}{a.root, cfgUsed, installDir, fetched, linked, relinked, unchanged, conflicts, results, dr})
+			Commit     string       `json:"commit,omitempty"`
+			Pushed     bool         `json:"pushed,omitempty"`
+		}{a.root, cfgUsed, installDir, fetched, linked, relinked, unchanged, conflicts, results, dr, commitSHA, pushed})
 	} else {
 		for _, r := range results {
 			switch r.Action {
@@ -194,6 +238,25 @@ func cmdSync(args []string) int {
 		if dr != nil {
 			if dr.Done {
 				fmt.Printf("dws: %s 已执行 skill setup\n", dr.Version)
+			}
+		}
+		if *commitFlag {
+			_, sha, did, cerr := commitSkills(a, *pushFlag, *yesFlag, false)
+			if cerr != nil {
+				return fail(cerr)
+			}
+			switch {
+			case sha == "":
+				fmt.Println("未提交")
+			case did:
+				fmt.Printf("已提交并推送 %s\n", sha)
+			default:
+				fmt.Printf("已提交 %s（未推送，加 --push 推送）\n", sha)
+			}
+		} else if !*dry {
+			if p, perr := collectGitPlan(a.root); perr == nil && !p.empty() {
+				a, d, m := p.counts()
+				fmt.Printf("提示: skills/ 有本地变更（+%d -%d ~%d），运行 skillctl commit --push 提交并推送\n", a, d, m)
 			}
 		}
 	}
