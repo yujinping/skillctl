@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+// version 是默认版本号，须与最新 git tag 一致：go install 不经 ldflags，用的就是它；
+// make / CI 构建时再用 -ldflags -X main.version=... 覆盖。
 var version = "0.1.2"
 
 const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检测、三方合并）

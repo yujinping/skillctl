@@ -20,6 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/yujinping/skillctl/main/install.sh 
 
 ```bash
 go install github.com/yujinping/skillctl@latest
+# 装到 $(go env GOPATH)/bin，需确认它不会遮住 ~/.local/bin 里的版本
 ```
 
 ## 快速开始
@@ -58,7 +59,10 @@ skillctl verify                 # 不联网：frontmatter、目录、安装软�
 make build   # bin/skillctl
 make e2e     # 本地 file:// 仓库跑完整场景
 make check   # vet + e2e
+make install # -> ~/.local/bin/skillctl
 ```
+
+版本号取自 git tag，构建时注入；发版只需打 `v*` tag。
 
 推 `v*` tag 会触发 GitHub Actions 构建五平台二进制并发布 Release。
 

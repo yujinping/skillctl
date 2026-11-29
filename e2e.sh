@@ -129,6 +129,11 @@ d=json.load(open(sys.argv[1]))
 assert d["skills"][0]["name"]=="demo"
 EOF
 
+say "10. version 输出正式版本号"
+"$BIN" --version >"$WORK/out.txt" 2>&1 || fail "version 命令执行失败"
+grep -Eq '^skillctl [0-9]+\.[0-9]+\.[0-9]+$' "$WORK/out.txt" ||
+	fail "version 不是正式版本号：$(cat "$WORK/out.txt")"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"

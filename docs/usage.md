@@ -168,11 +168,11 @@ go install github.com/yujinping/skillctl@latest
 ```bash
 make build          # -> bin/skillctl
 make e2e            # 用本地 file:// 仓库跑完整场景
-make install        # -> $(go env GOPATH)/bin/skillctl
+make install        # -> ~/.local/bin/skillctl（BIN_DIR 可覆盖）
 make release        # -> dist/skillctl-{darwin,linux,windows}-{amd64,arm64}
 ```
 
-纯标准库，无第三方依赖。版本经 `-ldflags -X main.version=...` 注入，`make release VERSION=0.1.3` 可覆盖。
+纯标准库，无第三方依赖。版本号取自 git tag（`git describe --tags --abbrev=0`），构建时经 `-ldflags -X main.version=...` 注入；`main.go` 里的默认值需与 tag 同步，`go install` 用的就是它。`make release VERSION=0.1.3` 可临时覆盖。
 
 ## 镜像缓存
 
