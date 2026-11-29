@@ -166,7 +166,12 @@ grep -q "1 新建" "$WORK/out.txt" || fail "sync 未报告新建链接"
 expect 0 env HOME="$WORK/home" "$BIN" sync --root "$REPO" --config "$WORK/sync.toml"
 grep -q "0 新建, 0 修复, 1 已存在" "$WORK/out.txt" || fail "sync 不幂等"
 
-say "11. version 输出正式版本号"
+say "11. 任意目录执行 sync（从安装目录反推仓库根）"
+expect 0 sh -c "cd '$WORK' && HOME='$WORK/home' '$BIN' sync --dry-run"
+grep -q "0 新建" "$WORK/out.txt" || fail "仓库外 sync 未识别已有安装"
+grep -q "整目录软链" "$WORK/out.txt" && fail "迁移后的安装目录不应再是整目录软链"
+
+say "12. version 输出正式版本号"
 "$BIN" --version >"$WORK/out.txt" 2>&1 || fail "version 命令执行失败"
 grep -Eq '^skillctl [0-9]+\.[0-9]+\.[0-9]+$' "$WORK/out.txt" ||
 	fail "version 不是正式版本号：$(cat "$WORK/out.txt")"

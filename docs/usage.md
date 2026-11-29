@@ -142,7 +142,8 @@ skillctl sync --force             # 允许把整目录软链迁移成真实目�
 skillctl sync --no-dws            # 本次不调 dws，全部按 git 技能链接
 ```
 
-`sync` 负责把「已经 clone 下来的仓库」变成「这台机器上可用的技能安装」：
+`sync` 负责把「已经 clone 下来的仓库」变成「这台机器上可用的技能安装」。不在仓库目录里也能执行：
+当前目录向上找不到 `skills.lock.json` 时，会从 `~/.agents/skills`（整目录软链或逐技能软链）反推出仓库根。
 
 1. 按 `skills.lock.json` 补齐缺失的技能目录（用 pin 的 commit 做 `git archive`，不查上游、不改 lock）；
 2. 确保安装目录可用（默认 `~/.agents/skills`）；

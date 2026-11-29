@@ -55,7 +55,7 @@ skillctl sync                   # 按 lock 补齐技能 + 建安装软链 + 按 
 
 `skillctl sync` 读仓库里的 `config/skillctl/config.toml`，把 clone 下来的仓库变成这台机器可用的技能安装：
 按 lock 补齐缺失目录、给 `~/.agents/skills` 建软链、可选调用 `dws` 安装官方技能。
-新机器只需：装 `skillctl` → clone 技能仓库 → `skillctl sync`。
+新机器只需：装 `skillctl` → clone 技能仓库 → `skillctl sync`；之后在任意目录执行都可以，`sync` 会从安装目录反推仓库根。
 
 ```toml
 [install]

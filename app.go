@@ -28,7 +28,15 @@ func newApp(rootFlag string) (*app, error) {
 	}
 	root, err := findRoot(start)
 	if err != nil {
-		return nil, err
+		if rootFlag != "" {
+			return nil, err
+		}
+		// 不在仓库里时，从默认安装目录反推仓库根：这样任意目录都能执行 sync。
+		r, ok := installRoot()
+		if !ok {
+			return nil, err
+		}
+		root = r
 	}
 	lockPath := filepath.Join(root, lockFileName)
 	lock, err := loadLock(lockPath)
@@ -40,6 +48,41 @@ func newApp(rootFlag string) (*app, error) {
 		return nil, err
 	}
 	return &app{root: root, lock: lock, lockPath: lockPath, git: g}, nil
+}
+
+// installRoot 从默认安装目录反推仓库根。~/.agents/skills 有两种形态：
+// 整目录软链指向 <root>/skills，或真实目录里装着指向 <root>/skills/<技能> 的逐技能软链。
+func installRoot() (string, bool) {
+	dir := expandHome("~/.agents/skills")
+	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if real, err := filepath.EvalSymlinks(dir); err == nil && filepath.Base(real) == "skills" {
+			root := filepath.Dir(real)
+			if isFile(filepath.Join(root, lockFileName)) {
+				return root, true
+			}
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if filepath.Base(filepath.Dir(real)) != "skills" {
+			continue
+		}
+		root := filepath.Dir(filepath.Dir(real))
+		if isFile(filepath.Join(root, lockFileName)) {
+			return root, true
+		}
+	}
+	return "", false
 }
 
 func (a *app) close() {
