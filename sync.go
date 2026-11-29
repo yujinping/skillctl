@@ -256,6 +256,10 @@ func cmdSync(args []string) int {
 			if !*pushFlag && p.Ahead > 0 {
 				fmt.Printf("提示: 还有 %d 个提交未推送\n", p.Ahead)
 			}
+		} else if !*dry && !*jsonOut && interactive() {
+			if err := interactiveGit(a); err != nil {
+				fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+			}
 		} else if !*dry {
 			if p, perr := collectGitPlan(a.root); perr == nil {
 				ad, del, md := p.counts()

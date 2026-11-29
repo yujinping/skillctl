@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 // changeItem 是一个技能目录（或 lock 文件）在 git 工作区里的变更汇总。
@@ -92,6 +94,45 @@ func cmdCommit(args []string) int {
 
 // commitSkills 收集计划、确认、提交并可选推送。
 // 返回 plan、提交后的短 sha（未提交为空）、是否推送。
+// interactiveGit 在交互终端里把“提交、推送”逐步问出来。用户拒绝时只提示，不报错。
+func interactiveGit(a *app) error {
+	p, err := collectGitPlan(a.root)
+	if err != nil || (p.empty() && p.Ahead == 0) {
+		return nil
+	}
+	if !p.empty() {
+		ad, del, md := p.counts()
+		if promptYes(fmt.Sprintf("发现技能变更（+%d -%d ~%d），提交？", ad, del, md)) {
+			_, sha, _, cerr := commitSkills(a, false, true, true)
+			if cerr != nil {
+				return cerr
+			}
+			if sha != "" {
+				fmt.Printf("已提交 %s\n", sha)
+			}
+		} else {
+			fmt.Println("提示: 未提交，可稍后运行 skillctl commit --push")
+		}
+	}
+	p, err = collectGitPlan(a.root)
+	if err != nil || p.Ahead == 0 {
+		return nil
+	}
+	if p.Behind > 0 {
+		fmt.Printf("提示: 有 %d 个提交未推送，但本地落后上游 %d 个提交，先 git pull\n", p.Ahead, p.Behind)
+		return nil
+	}
+	if promptYes(fmt.Sprintf("推送 %d 个提交到 %s？", p.Ahead, p.Upstream)) {
+		if _, err := gitOutput(a.root, "push"); err != nil {
+			return fmt.Errorf("推送失败: %w", err)
+		}
+		fmt.Println("已推送")
+	} else {
+		fmt.Printf("提示: 有 %d 个提交未推送，可稍后运行 skillctl commit --push\n", p.Ahead)
+	}
+	return nil
+}
+
 func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) {
 	var plan gitPlan
 	if _, err := gitOutput(a.root, "rev-parse", "--git-dir"); err != nil {
@@ -344,6 +385,24 @@ func printGitPlan(p gitPlan) {
 	if p.Behind > 0 {
 		fmt.Printf("另: 落后上游 %d 个提交，先 git pull\n", p.Behind)
 	}
+}
+
+// interactive 判断当前是否处在可交互的终端里。
+func interactive() bool {
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+// promptYes 问一个 y/N 问题；读不到输入（如管道结束）按“否”处理。
+func promptYes(prompt string) bool {
+	fmt.Printf("%s [y/N] ", prompt)
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		fmt.Println()
+		return false
+	}
+	line = strings.ToLower(strings.TrimSpace(line))
+	fmt.Println()
+	return line == "y" || line == "yes"
 }
 
 func confirm(prompt string) (bool, error) {
