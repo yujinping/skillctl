@@ -17,8 +17,7 @@
   （base = pin、ours = 工作区、theirs = 上游新版本），冲突留在文件里由你决定。
 - **一条命令装好一台机器**：`skillctl sync` 按 lock 补齐缺失技能、在 `~/.agents/skills`
   建好软链；新电脑/服务器上 clone 完直接跑，之后在**任意目录**执行都能找到仓库。
-- **官方技能可以交给 dws 管**：`config/skillctl/config.toml` 里声明版本下限和技能清单，
-  `sync` 负责调用 `dws skill setup`，仓库里不必再存这些副本。
+- **安装描述可入库**：`config/skillctl/config.toml` 跟仓库一起走，安装目录、链哪些技能都能固定下来。
 - **CI 友好**：`check` 有更新退出 1，`--strict` 连本地改动/缺失也算失败；`--json` 便于脚本消费。
 - **离线自检**：`verify` 不联网，校验 frontmatter、name 一致性、description 长度和安装软链。
 - **单二进制**：Go 静态编译，macOS / Linux / Windows 五个平台，无运行时依赖。
@@ -49,7 +48,7 @@ skillctl update                 # 干净时整体替换；本地有改动会拒�
 skillctl update handoff --merge # 三方合并 base=pin / ours=工作区 / theirs=上游新版本
 skillctl check                  # CI / pre-commit：有更新退出 1
 skillctl verify                 # 不联网：frontmatter、目录、安装软链
-skillctl sync                   # 按 lock 补齐技能 + 建安装软链 + 按 config.toml 调 dws
+skillctl sync                   # 按 lock 补齐技能 + 建安装软链
 ```
 
 约定：技能目录固定为 `skills/<name>`，lock 在仓库根；工具只改工作区，不 commit、不 push。
@@ -63,31 +62,29 @@ skillctl sync                   # 按 lock 补齐技能 + 建安装软链 + 按 
 | `update` | 干净直接替换；`--merge` 三方合并；`--dry-run` 只看计划；`--to REF` 一次性指定版本 |
 | `add` | 登记上游；`--existing` 只登记已有目录；`--commit` 跟踪分支但 pin 到指定版本 |
 | `verify` | 本地校验 frontmatter、name 一致性、description 长度、`~/.agents/skills` 软链 |
-| `sync` | 按 lock 补齐缺失技能、建/修安装软链；`config/skillctl/config.toml` 可把官方技能交给 dws；`--force` 迁移整目录软链 |
+| `sync` | 按 lock 补齐缺失技能、建/修安装软链；`--force` 把整目录软链迁移成真实目录 |
 
 所有命令支持 `--root DIR`；`status`、`check`、`sync` 支持 `--json`。退出码：`0` 正常，`1` 有更新或拒绝执行，`2` 参数/网络/仓库错误。
 
 ## 一键安装 / 同步
 
 `skillctl sync` 读仓库里的 `config/skillctl/config.toml`，把 clone 下来的仓库变成这台机器可用的技能安装：
-按 lock 补齐缺失目录、给 `~/.agents/skills` 建软链、可选调用 `dws` 安装官方技能。
+按 lock 补齐缺失目录、给 `~/.agents/skills` 建软链。
 新机器只需：装 `skillctl` → clone 技能仓库 → `skillctl sync`；之后在任意目录执行都可以，`sync` 会从安装目录反推仓库根。
 
 ```toml
 [install]
-dir = "~/.agents/skills"
-link_all = true
-
-[dws]
-enabled = true
-bin = "~/apps/bin/dws"
-min_version = "1.0.62"
-mode = "multi"
-target = "agents"
-skills = ["dingtalk-chat", "dingtalk-doc"]
+dir = "~/.agents/skills"   # 安装根目录，支持 ~
+link_all = true            # true: 链 skills/ 下所有技能；false: 只链 lock 条目
 ```
 
 字段与迁移细节见 [docs/usage.md](docs/usage.md#sync)。
+
+## 可选集成
+
+如果某些技能由外部安装器维护（例如钉钉的 `dws` 技能市场），可以在同一个 `config.toml` 里加
+`[dws]` 段，让 `sync` 把它们交给该安装器，仓库里不再保存副本。这是可选能力，不配置时
+`sync` 只做「补齐 + 建软链」。见 [docs/dws.md](docs/dws.md)。
 
 ## 文档
 
