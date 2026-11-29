@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/.gocache/
+/.gomodcache/
+/.gotmp/
+*.test
+.DS_Store

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# skillctl 端到端测试：用本地 file:// 仓库模拟上游，覆盖 status/check/update/merge/冲突。
+set -u
+
+BIN="${BIN:-$(cd "$(dirname "$0")" && pwd)/bin/skillctl}"
+WORK="${WORK:-$(mktemp -d /tmp/skillctl-e2e.XXXXXX)}"
+export SKILLCTL_CACHE="$WORK/cache"
+UP="$WORK/up"
+REPO="$WORK/repo"
+REPO2="$WORK/repo2"
+FAILED=0
+
+say() { printf '\n== %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
+ok() { printf 'ok: %s\n' "$*"; }
+
+# 期望退出码：expect <code> <cmd...>
+expect() {
+	local want="$1"
+	shift
+	"$@" >"$WORK/out.txt" 2>&1
+	local got=$?
+	if [ "$got" -ne "$want" ]; then
+		fail "期望退出码 $want，实际 $got：$*"
+		sed 's/^/    /' "$WORK/out.txt"
+	else
+		ok "退出码 $got：$*"
+	fi
+}
+
+reset_upstream() {
+	rm -rf "$UP" "$REPO" "$WORK/cache"
+	mkdir -p "$UP/skills/demo" "$REPO/skills"
+	(
+		cd "$UP"
+		git init -q -b main
+		git config user.email e2e@test.local
+		git config user.name e2e
+		cat >skills/demo/SKILL.md <<'EOF'
+---
+name: demo
+description: A demo skill for e2e.
+---
+# Demo
+line one
+EOF
+		printf 'alpha\n' >skills/demo/extra.txt
+		git add -A
+		git commit -qm init
+	)
+	(cd "$REPO" && git init -q -b main)
+	"$BIN" add demo --repo "file://$UP" --ref main --root "$REPO" >/dev/null || fail "add 失败"
+}
+
+say "构建"
+(cd "$(dirname "$0")" && GOCACHE="$WORK/gocache" GOMODCACHE="$WORK/gomodcache" GOTMPDIR="$WORK" go build -o "$BIN" .) || {
+	echo "构建失败"
+	exit 1
+}
+
+say "1. add 后状态为 ok"
+reset_upstream
+expect 0 "$BIN" status --root "$REPO"
+grep -q "demo.*ok" "$WORK/out.txt" || fail "status 未显示 ok"
+
+say "2. 上游有新提交：status=update，check 退出 1"
+(cd "$UP" && printf 'beta\n' >>skills/demo/extra.txt && git commit -qam v2)
+expect 0 "$BIN" status --root "$REPO"
+grep -q "update" "$WORK/out.txt" || fail "status 未显示 update"
+expect 1 "$BIN" check --root "$REPO"
+
+say "3. 干净工作区 update 直接替换"
+expect 0 "$BIN" update --root "$REPO"
+grep -q beta "$REPO/skills/demo/extra.txt" || fail "update 后缺少上游内容"
+expect 0 "$BIN" check --root "$REPO"
+
+say "4. 本地改动 + 上游改动：默认拒绝，--merge 合并"
+printf 'line one local\n' >"$REPO/skills/demo/SKILL.md.tmp"
+sed 's/^line one$/line one local/' "$REPO/skills/demo/SKILL.md" >"$REPO/skills/demo/SKILL.md.tmp"
+mv "$REPO/skills/demo/SKILL.md.tmp" "$REPO/skills/demo/SKILL.md"
+(cd "$UP" && printf 'gamma\n' >>skills/demo/extra.txt && git commit -qam v3)
+expect 0 "$BIN" status --root "$REPO"
+grep -q "+modified" "$WORK/out.txt" || fail "status 未显示 update+modified"
+expect 1 "$BIN" update --root "$REPO"
+grep -q "line one local" "$REPO/skills/demo/SKILL.md" || fail "拒绝时不应覆盖本地改动"
+expect 0 "$BIN" update --root "$REPO" --merge
+grep -q "line one local" "$REPO/skills/demo/SKILL.md" || fail "合并后本地改动丢失"
+grep -q gamma "$REPO/skills/demo/extra.txt" || fail "合并后上游改动丢失"
+grep -q "line one" "$REPO/skills/demo/SKILL.md" || fail "合并后基础内容丢失"
+
+say "5. 冲突：update --merge 退出 1，写入冲突标记，lock 不更新"
+sed 's/^alpha$/alpha local/' "$REPO/skills/demo/extra.txt" >"$WORK/e" && mv "$WORK/e" "$REPO/skills/demo/extra.txt"
+(cd "$UP" && sed 's/^alpha$/alpha upstream/' skills/demo/extra.txt >"$WORK/e" && mv "$WORK/e" skills/demo/extra.txt && git commit -qam v4)
+LOCK_BEFORE=$(shasum "$REPO/skills.lock.json" | cut -d' ' -f1)
+expect 1 "$BIN" update --root "$REPO" --merge
+grep -q '<<<<<<<' "$REPO/skills/demo/extra.txt" || fail "冲突未写入标记"
+LOCK_AFTER=$(shasum "$REPO/skills.lock.json" | cut -d' ' -f1)
+[ "$LOCK_BEFORE" = "$LOCK_AFTER" ] || fail "冲突时 lock 被修改"
+
+say "6. --to 指定 tag、--dry-run 不改文件"
+(cd "$UP" && git tag v9.9.9)
+expect 0 "$BIN" update --root "$REPO" --to v9.9.9 --dry-run
+grep -q "将更新" "$WORK/out.txt" || fail "dry-run 未给出计划"
+
+say "7. add --existing 只登记现有目录"
+rm -rf "$REPO2"
+mkdir -p "$REPO2/skills/manual"
+(cd "$REPO2" && git init -q -b main)
+cat >"$REPO2/skills/manual/SKILL.md" <<'EOF'
+---
+name: manual
+description: 手工维护的技能。
+---
+# manual
+EOF
+expect 0 "$BIN" add manual --repo "file://$UP" --ref main --path skills/demo --existing --root "$REPO2"
+grep -q '"name": "manual"' "$REPO2/skills.lock.json" || fail "--existing 未写入 lock"
+expect 0 "$BIN" verify --root "$REPO2"
+
+say "8. verify 抓出 frontmatter 名称不一致"
+sed 's/^name: manual$/name: other/' "$REPO2/skills/manual/SKILL.md" >"$WORK/e" && mv "$WORK/e" "$REPO2/skills/manual/SKILL.md"
+expect 2 "$BIN" verify --root "$REPO2"
+
+say "9. --json 输出可解析"
+expect 0 "$BIN" status --root "$REPO" --json --offline
+python3 - "$WORK/out.txt" <<'EOF' || fail "status --json 不是合法 JSON"
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert d["skills"][0]["name"]=="demo"
+EOF
+
+if [ "$FAILED" -ne 0 ]; then
+	echo
+	echo "有失败项"
+	exit 1
+fi
+echo
+echo "全部通过（工作目录 $WORK）"

@@ -1,0 +1,67 @@
+# skillctl
+
+把技能目录当作**上游仓库的 vendor 副本**来管理：版本清单 `skills.lock.json` 随技能仓库入库，
+每个技能记录来源仓库、上游目录和 commit。换台机器 clone 后，`skillctl status` 就能告诉你
+哪些技能落后于上游、哪些被本地改过；`update` 在本地有改动时默认拒绝，显式 `--merge` 才做三方合并。
+
+替代 `npx skills update` 那种整包重装：版本记录跟着代码走（不是 `~/.agents/`），
+上游可以是任意 git remote（GitHub / Gitee / 自建 / `file://`），运行时只有一个 Go 二进制。
+
+## 安装
+
+从 [Releases](https://github.com/yujinping/skillctl/releases) 下载对应平台二进制，或：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yujinping/skillctl/main/install.sh | sh
+# 默认装到 ~/.local/bin，可用 BIN_DIR=/usr/local/bin 覆盖
+```
+
+有 Go 工具链时：
+
+```bash
+go install github.com/yujinping/skillctl@latest
+```
+
+## 快速开始
+
+```bash
+cd your-skills-repo
+skillctl add handoff --repo https://github.com/yujinping/handoff.git --ref main
+skillctl status                 # 看 pin 与上游
+skillctl update                 # 干净时整体替换；本地有改动会拒绝
+skillctl update handoff --merge # 三方合并 base=pin / ours=工作区 / theirs=上游新版本
+skillctl check                  # CI / pre-commit：有更新退出 1
+skillctl verify                 # 不联网：frontmatter、目录、安装软链
+```
+
+约定：技能目录固定为 `skills/<name>`，lock 在仓库根；工具只改工作区，不 commit、不 push。
+
+## 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `status` | 对比 pin / 上游 / 工作区，输出 `ok`、`update (+N)`、`modified`、`missing`、`error` |
+| `check` | 有更新退出 1；`--strict` 时本地改动/缺失也退出 1 |
+| `update` | 干净直接替换；`--merge` 三方合并；`--dry-run` 只看计划；`--to REF` 一次性指定版本 |
+| `add` | 登记上游；`--existing` 只登记已有目录；`--commit` 跟踪分支但 pin 到指定版本 |
+| `verify` | 本地校验 frontmatter、name 一致性、description 长度、`~/.agents/skills` 软链 |
+
+所有命令支持 `--root DIR` 和 `--json`。退出码：`0` 正常，`1` 有更新或拒绝执行，`2` 参数/网络/仓库错误。
+
+## 文档
+
+完整说明见 [docs/usage.md](docs/usage.md)：lock 格式、三方合并细节、镜像缓存、已知限制。
+
+## 开发
+
+```bash
+make build   # bin/skillctl
+make e2e     # 本地 file:// 仓库跑完整场景
+make check   # vet + e2e
+```
+
+推 `v*` tag 会触发 GitHub Actions 构建五平台二进制并发布 Release。
+
+## License
+
+MIT
