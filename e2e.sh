@@ -232,6 +232,37 @@ grep -q "未推送" "$WORK/out.txt" || fail "commit 未提示未推送提交"
 expect 0 "$BIN" commit --root "$CR" --push --yes
 git --git-dir="$CB" log --oneline -1 | grep -q "manual tweak" || fail "未推送提交没有推上去"
 
+say "16. sync 默认更新上游，且保留未纳入 git 的本地文件"
+U2="$WORK/up3"
+R2="$WORK/repo3"
+mkdir -p "$U2/skills/foo" "$R2/skills"
+(
+	cd "$U2"
+	git init -q -b main
+	git config user.email e2e@test.local
+	git config user.name e2e
+	printf -- '---\nname: foo\ndescription: foo v1\n---\nv1\n' >skills/foo/SKILL.md
+	git add -A
+	git commit -qm v1
+)
+(cd "$R2" && git init -q -b main)
+"$BIN" add foo --repo "file://$U2" --ref main --root "$R2" >/dev/null || fail "add foo 失败"
+git -C "$R2" add -A
+git -C "$R2" -c user.email=e2e@test.local -c user.name=e2e commit -qm init
+printf 'keep me\n' >"$R2/skills/foo/local.md"
+(
+	cd "$U2"
+	printf -- '---\nname: foo\ndescription: foo v2\n---\nv2\n' >skills/foo/SKILL.md
+	printf 'new\n' >skills/foo/upstream-new.md
+	git add -A
+	git commit -qm v2
+)
+expect 0 env HOME="$WORK/home3" "$BIN" sync --root "$R2" --no-link --no-dws
+grep -q "foo v2" "$R2/skills/foo/SKILL.md" || fail "sync 未更新到上游 v2"
+[ -f "$R2/skills/foo/local.md" ] || fail "sync 删除了未纳入 git 的本地文件"
+[ -f "$R2/skills/foo/upstream-new.md" ] || fail "sync 未带上上游新文件"
+grep -q "上游更新: 1" "$WORK/out.txt" || fail "sync 未报告上游更新数量"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"

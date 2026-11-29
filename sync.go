@@ -37,6 +37,8 @@ func cmdSync(args []string) int {
 	noLink := fs.Bool("no-link", false, "只补齐技能文件，不建安装软链")
 	commitFlag := fs.Bool("commit", false, "把 skills/ 下的本地变更提交（需确认）")
 	pushFlag := fs.Bool("push", false, "提交后推送到上游（需同时 --commit）")
+	noUpdate := fs.Bool("no-update", false, "不检查上游更新")
+	mergeUpd := fs.Bool("merge", false, "上游更新遇到本地改动时做三方合并")
 	yesFlag := fs.Bool("yes", false, "跳过提交确认")
 	if !parseOrFail(fs, args) {
 		return 2
@@ -86,12 +88,33 @@ func cmdSync(args []string) int {
 	}
 	unpinned := false
 
+	// 0.6 默认把 lock 里的技能更新到上游最新（--no-update 跳过）；
+	// 未纳入 git 的本地文件会保留，本地有改动的技能则跳过等 --merge。
+	updated, skippedUpd := 0, 0
+	if !*noUpdate {
+		changedLock := false
+		for i := range a.lock.Skills {
+			ok, ch := a.updateOne(i, *mergeUpd, *dry, "", *jsonOut)
+			if ch {
+				updated++
+				changedLock = true
+			} else if !ok {
+				skippedUpd++
+			}
+		}
+		if changedLock && !*dry {
+			if err := a.saveLock(); err != nil {
+				return fail(err)
+			}
+		}
+	}
+
 	// 1. 按 lock 补齐缺失的技能文件；不改已有工作区。
 	for i := range a.lock.Skills {
 		e := a.lock.Skills[i]
 		dest := a.dest(e.Name)
 		if isDir(dest) {
-			if a.isDirty(e) {
+			if a.pinnedDirty(e) {
 				results = append(results, syncResult{e.Name, "dirty", "本地有改动，保留"})
 			} else {
 				results = append(results, syncResult{Name: e.Name, Action: "unchanged"})
@@ -210,6 +233,7 @@ func cmdSync(args []string) int {
 			Root       string       `json:"root"`
 			Config     string       `json:"config"`
 			InstallDir string       `json:"install_dir"`
+			Updated    int          `json:"updated,omitempty"`
 			Fetched    int          `json:"fetched"`
 			Linked     int          `json:"linked"`
 			Relinked   int          `json:"relinked"`
@@ -219,7 +243,7 @@ func cmdSync(args []string) int {
 			DWS        *dwsRun      `json:"dws,omitempty"`
 			Commit     string       `json:"commit,omitempty"`
 			Pushed     bool         `json:"pushed,omitempty"`
-		}{a.root, cfgUsed, installDir, fetched, linked, relinked, unchanged, conflicts, results, dr, commitSHA, pushed})
+		}{a.root, cfgUsed, installDir, updated, fetched, linked, relinked, unchanged, conflicts, results, dr, commitSHA, pushed})
 	} else {
 		for _, r := range results {
 			switch r.Action {
@@ -232,6 +256,13 @@ func cmdSync(args []string) int {
 			default:
 				fmt.Printf("%s: %s %s\n", r.Name, r.Action, r.Detail)
 			}
+		}
+		if !*noUpdate {
+			fmt.Printf("上游更新: %d 个技能", updated)
+			if skippedUpd > 0 {
+				fmt.Printf("（%d 个本地有改动，跳过，可加 --merge）", skippedUpd)
+			}
+			fmt.Println()
 		}
 		fmt.Printf("\n文件: %d 个按 lock 拉取；安装链接: %d 新建, %d 修复, %d 已存在, %d 冲突\n",
 			fetched, linked, relinked, unchanged, conflicts)

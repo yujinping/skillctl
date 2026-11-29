@@ -139,14 +139,10 @@ func (a *app) statusOne(i int, offline bool) skillStatus {
 		Behind: -1,
 	}
 
-	ts, err := hashTree(a.dest(e.Name))
 	switch {
-	case err != nil && os.IsNotExist(err):
+	case !isDir(a.dest(e.Name)):
 		st.Local = "missing"
-	case err != nil:
-		st.Local = "error"
-		st.Error = err.Error()
-	case ts.Hash != e.TreeHash:
+	case a.pinnedDirty(e):
 		st.Local = "modified"
 	default:
 		st.Local = "ok"

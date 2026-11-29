@@ -469,3 +469,61 @@ func label(sha, tag string) string {
 	}
 	return shortSHA(sha)
 }
+
+// hashTreeSkip 与 hashTree 相同，但跳过 rel 路径集合里的文件（用于忽略未纳入 git 的本地文件）。
+func hashTreeSkip(root string, skip map[string]bool) (treeState, error) {
+	h := sha256.New()
+	files := 0
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p != root && ignoredName(d.Name()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return relErr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if skip[relSlash] {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, readErr := os.Readlink(p)
+			if readErr != nil {
+				return readErr
+			}
+			fmt.Fprintf(h, "%s\x00link\x00%s\n", relSlash, target)
+		case info.Mode().IsRegular():
+			sum, sumErr := fileSHA256(p)
+			if sumErr != nil {
+				return sumErr
+			}
+			mode := "644"
+			if info.Mode().Perm()&0o111 != 0 {
+				mode = "755"
+			}
+			fmt.Fprintf(h, "%s\x00%s\x00%s\n", relSlash, mode, sum)
+		default:
+			return nil
+		}
+		files++
+		return nil
+	})
+	if err != nil {
+		return treeState{}, err
+	}
+	return treeState{Hash: fmt.Sprintf("%x", h.Sum(nil)), Files: files}, nil
+}

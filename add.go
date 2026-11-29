@@ -41,6 +41,9 @@ func cmdAdd(args []string) int {
 		return fail(err)
 	}
 	defer a.close()
+	if err := a.requireRepo(); err != nil {
+		return fail(err)
+	}
 
 	idx, exists := a.lock.find(name)
 	if exists && !*force {

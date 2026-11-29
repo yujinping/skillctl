@@ -56,6 +56,9 @@ func cmdCommit(args []string) int {
 		return fail(err)
 	}
 	defer a.close()
+	if err := a.requireRepo(); err != nil {
+		return fail(err)
+	}
 
 	plan, sha, pushed, err := commitSkills(a, *push, *yes, *jsonOut)
 	if err != nil {

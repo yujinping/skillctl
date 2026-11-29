@@ -143,15 +143,21 @@ skillctl sync --dry-run           # 只打印计划
 skillctl sync --force             # 把 ~/.agents/skills 整目录软链迁移成真实目录
 skillctl sync --no-dws            # 本次忽略 [dws] 段，全部按仓库副本链接
 skillctl sync --commit --push     # 同步后把 skills/ 的变更提交并推送（需确认）
+skillctl sync --no-update         # 不查上游，只补缺失 + 建链
+skillctl sync --merge             # 上游更新且本地有改动时做三方合并
 ```
 
 `sync` 负责把「已经 clone 下来的仓库」变成「这台机器上可用的技能安装」。不在仓库目录里也能执行：
 当前目录向上找不到 `skills.lock.json` 时，会从 `~/.agents/skills`（整目录软链或逐技能软链）反推出仓库根。
 
-1. 按 `skills.lock.json` 补齐缺失的技能目录（用 pin 的 commit 做 `git archive`，不查上游、不改 lock）；
+1. 按 lock 把每个技能更新到 pin 版本（默认行为；`--no-update` 跳过，`--merge` 对本地改动做三方合并）。
+   本地有未提交改动的技能会跳过并计数，不会覆盖；更新过的技能会写回 lock；
+2. 按 `skills.lock.json` 补齐缺失的技能目录（用 pin 的 commit 做 `git archive`，不查上游、不改 lock）；
    本地已经删除（git 状态为 D）的技能视为主动下线：移出 lock，不复活；
-2. 确保安装目录可用（默认 `~/.agents/skills`）；
-3. 逐个技能建软链到仓库 `skills/<name>`，只建/修软链，不覆盖真实目录。
+3. 更新替换目录时，旧目录里「新版本中没有」的本地文件会被带过去——未纳入 git 的笔记、脚本不会被删；
+4. 确保安装目录可用（默认 `~/.agents/skills`）；
+5. 逐个技能建软链到仓库 `skills/<name>`，只建/修软链，不覆盖真实目录；
+6. 交互终端里若有未提交变更，会问是否提交；提交后再问是否推送（非交互环境只提示）。
 
 配置了 `[dws]` 段时，交给它管理的技能会先从安装目录摘掉，再由 `dws skill setup` 安装；
 细节见 [dws.md](dws.md)。

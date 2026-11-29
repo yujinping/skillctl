@@ -17,8 +17,9 @@
   （base = pin、ours = 工作区、theirs = 上游新版本），冲突留在文件里由你决定。
 - **改动能回流**：新增、删除、修改过的技能会被 `commit` 识别，确认后提交（`--push` 再推远端）；
   删除的技能同时从 lock 移除，不会被下次 `sync` 复活；有提交没推送时 `sync` 也会提醒。
-- **一条命令装好一台机器**：`skillctl sync` 按 lock 补齐缺失技能、在 `~/.agents/skills`
-  建好软链；新电脑/服务器上 clone 完直接跑，之后在**任意目录**执行都能找到仓库。
+- **一条命令装好一台机器**：`skillctl sync` 先按 lock 把上游更新到 pin、补齐缺失技能，再在
+  `~/.agents/skills` 建好软链；本地多出来的、还没纳入 git 的文件不会被删。新电脑/服务器上
+  clone 完直接跑，之后在**任意目录**执行都能找到仓库。
 - **安装描述可入库**：`config/skillctl/config.toml` 跟仓库一起走，安装目录、链哪些技能都能固定下来。
 - **CI 友好**：`check` 有更新退出 1，`--strict` 连本地改动/缺失也算失败；`--json` 便于脚本消费。
 - **离线自检**：`verify` 不联网，校验 frontmatter、name 一致性、description 长度和安装软链。
@@ -50,7 +51,7 @@ skillctl update                 # 干净时整体替换；本地有改动会拒�
 skillctl update handoff --merge # 三方合并 base=pin / ours=工作区 / theirs=上游新版本
 skillctl check                  # CI / pre-commit：有更新退出 1
 skillctl verify                 # 不联网：frontmatter、目录、安装软链
-skillctl sync                   # 按 lock 补齐技能 + 建安装软链
+skillctl sync                   # 更新上游 + 补齐技能 + 建安装软链
 skillctl commit --push          # 提交新增/删除/修改的技能并推送（需确认）
 ```
 
@@ -67,7 +68,7 @@ skillctl commit --push          # 提交新增/删除/修改的技能并推送�
 | `update` | 干净直接替换；`--merge` 三方合并；`--dry-run` 只看计划；`--to REF` 一次性指定版本 |
 | `add` | 登记上游；`--existing` 只登记已有目录；`--commit` 跟踪分支但 pin 到指定版本 |
 | `verify` | 本地校验 frontmatter、name 一致性、description 长度、`~/.agents/skills` 软链 |
-| `sync` | 按 lock 补齐缺失技能、建/修安装软链；`--force` 把整目录软链迁移成真实目录 |
+| `sync` | 默认先按 lock 更新上游，再补缺失、建/修安装软链；`--no-update` 跳过更新，`--force` 把整目录软链迁移成真实目录 |
 | `commit` | 只提交 `skills/` 与 lock 的变更；`--push` 推送；默认逐条确认 |
 
 所有命令支持 `--root DIR`；`status`、`check`、`sync` 支持 `--json`。退出码：`0` 正常，`1` 有更新或拒绝执行，`2` 参数/网络/仓库错误。
@@ -75,7 +76,8 @@ skillctl commit --push          # 提交新增/删除/修改的技能并推送�
 ## 一键安装 / 同步
 
 `skillctl sync` 读仓库里的 `config/skillctl/config.toml`，把 clone 下来的仓库变成这台机器可用的技能安装：
-按 lock 补齐缺失目录、给 `~/.agents/skills` 建软链。
+先按 lock 把每个技能更新到 pin（本地有改动会跳过，可用 `--merge` 三方合并），再补齐缺失目录、
+给 `~/.agents/skills` 建软链。本地多出来、尚未纳入 git 的文件在更新时会被原样保留。
 新机器只需：装 `skillctl` → clone 技能仓库 → `skillctl sync`；之后在任意目录执行都可以，`sync` 会从安装目录反推仓库根。
 本机新增或删除了技能，用 `skillctl commit --push` 把变更送回技能仓库，其他机器下次 `sync` 就能拿到。
 
@@ -91,7 +93,7 @@ link_all = true            # true: 链 skills/ 下所有技能；false: 只链 l
 
 如果某些技能由外部安装器维护（例如钉钉的 `dws` 技能市场），可以在同一个 `config.toml` 里加
 `[dws]` 段，让 `sync` 把它们交给该安装器，仓库里不再保存副本。这是可选能力，不配置时
-`sync` 只做「补齐 + 建软链」。见 [docs/dws.md](docs/dws.md)。
+`sync` 只做「更新 + 补齐 + 建软链」。见 [docs/dws.md](docs/dws.md)。
 
 ## 文档
 

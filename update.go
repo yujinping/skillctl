@@ -3,7 +3,9 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -22,6 +24,9 @@ func cmdUpdate(args []string) int {
 		return fail(err)
 	}
 	defer a.close()
+	if err := a.requireRepo(); err != nil {
+		return fail(err)
+	}
 
 	idxs, unknown := a.selectEntries(fs.Args())
 	if len(idxs) == 0 && len(unknown) == 0 {
@@ -32,7 +37,7 @@ func cmdUpdate(args []string) int {
 	changed := false
 	failed := false
 	for _, i := range idxs {
-		ok, ch := a.updateOne(i, *merge, *dry, *to)
+		ok, ch := a.updateOne(i, *merge, *dry, *to, false)
 		if !ok {
 			failed = true
 		}
@@ -54,9 +59,19 @@ func cmdUpdate(args []string) int {
 	return 0
 }
 
-func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed bool) {
+func (a *app) updateOne(i int, merge, dry bool, to string, quiet bool) (ok bool, changed bool) {
 	e := &a.lock.Skills[i]
 	oldLabel := label(e.Commit, e.Tag)
+	info := func(format string, args ...any) {
+		if !quiet {
+			fmt.Printf(format+"\n", args...)
+		}
+	}
+	warnf := func(format string, args ...any) {
+		if !quiet {
+			fmt.Fprintf(os.Stderr, format+"\n", args...)
+		}
+	}
 
 	ref := e.Ref
 	if to != "" {
@@ -64,15 +79,15 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 	}
 	sha, _, err := a.git.lsRemote(e.Repo, ref)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+		warnf("%s: %v", e.Name, err)
 		return false, false
 	}
 
 	if sha == e.Commit {
-		if a.isDirty(*e) {
-			fmt.Printf("%s: 已是最新 %s（本地有改动，保留）\n", e.Name, oldLabel)
+		if a.pinnedDirty(*e) {
+			info("%s: 已是最新 %s（本地有改动，保留）", e.Name, oldLabel)
 		} else {
-			fmt.Printf("%s: 已是最新 %s\n", e.Name, oldLabel)
+			info("%s: 已是最新 %s", e.Name, oldLabel)
 		}
 		return true, false
 	}
@@ -81,17 +96,17 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 	if tags, terr := a.git.tags(e.Repo); terr == nil {
 		tag = pickTag(tags[sha])
 	}
-	dirty := a.isDirty(*e)
+	dirty := a.pinnedDirty(*e)
 	if dry {
 		suffix := ""
 		if dirty {
 			suffix = "（本地有改动，需 --merge）"
 		}
-		fmt.Printf("%s: 将更新 %s -> %s%s\n", e.Name, oldLabel, label(sha, tag), suffix)
+		info("%s: 将更新 %s -> %s%s", e.Name, oldLabel, label(sha, tag), suffix)
 		return true, false
 	}
 	if dirty && !merge {
-		fmt.Fprintf(os.Stderr, "%s: 跳过，本地有改动（加 --merge 做三方合并）\n", e.Name)
+		warnf("%s: 跳过，本地有改动（加 --merge 做三方合并）", e.Name)
 		return false, false
 	}
 
@@ -101,18 +116,19 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 		return false, false
 	}
 	if err := a.git.archive(e.Repo, sha, e.Path, theirs); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+		warnf("%s: %v", e.Name, err)
 		return false, false
 	}
 	srcState, err := hashTree(theirs)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: 计算上游目录哈希失败: %v\n", e.Name, err)
+		warnf("%s: 计算上游目录哈希失败: %v", e.Name, err)
 		return false, false
 	}
 
 	if !dirty {
+		a.preserveLocalOnly(e.Name, theirs)
 		if err := replaceDir(dest, theirs); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: 替换目录失败: %v\n", e.Name, err)
+			warnf("%s: 替换目录失败: %v", e.Name, err)
 			return false, false
 		}
 	} else {
@@ -121,7 +137,7 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 			return false, false
 		}
 		if err := a.git.archive(e.Repo, e.Commit, e.Path, base); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: 导出 pinned 版本失败: %v\n", e.Name, err)
+			warnf("%s: 导出 pinned 版本失败: %v", e.Name, err)
 			return false, false
 		}
 		ours, err := a.tempDir()
@@ -129,7 +145,7 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 			return false, false
 		}
 		if err := copyTree(dest, ours); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: 读取本地目录失败: %v\n", e.Name, err)
+			warnf("%s: 读取本地目录失败: %v", e.Name, err)
 			return false, false
 		}
 		merged, err := a.tempDir()
@@ -138,17 +154,17 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 		}
 		conflicts, err := merge3(base, ours, theirs, merged)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: 三方合并失败: %v\n", e.Name, err)
+			warnf("%s: 三方合并失败: %v", e.Name, err)
 			return false, false
 		}
 		if err := replaceDir(dest, merged); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: 写回合并结果失败: %v\n", e.Name, err)
+			warnf("%s: 写回合并结果失败: %v", e.Name, err)
 			return false, false
 		}
 		if len(conflicts) > 0 {
-			fmt.Fprintf(os.Stderr, "%s: 合并冲突 %d 个文件，已写入冲突标记，lock 未更新：\n", e.Name, len(conflicts))
+			warnf("%s: 合并冲突 %d 个文件，已写入冲突标记，lock 未更新：", e.Name, len(conflicts))
 			for _, f := range conflicts {
-				fmt.Fprintf(os.Stderr, "  - %s\n", f)
+				warnf("  - %s", f)
 			}
 			return false, false
 		}
@@ -158,8 +174,46 @@ func (a *app) updateOne(i int, merge, dry bool, to string) (ok bool, changed boo
 	e.Tag = tag
 	e.TreeHash = srcState.Hash
 	e.VendoredAt = nowUTC()
-	fmt.Printf("%s: 已更新 %s -> %s（%d 文件）\n", e.Name, oldLabel, label(sha, tag), srcState.Files)
+	info("%s: 已更新 %s -> %s（%d 文件）", e.Name, oldLabel, label(sha, tag), srcState.Files)
 	return true, true
+}
+
+// preserveLocalOnly 把旧目录里不在新版本中的本地文件带进新版本，
+// 避免 update/replaceDir 时把未纳入 git 的内容一起删掉。
+func (a *app) preserveLocalOnly(name, stage string) {
+	dest := a.dest(name)
+	if !isDir(dest) {
+		return
+	}
+	theirs, err := treeFileSet(stage)
+	if err != nil {
+		return
+	}
+	_ = filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(dest, p)
+		if relErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if theirs[relSlash] || ignoredName(d.Name()) {
+			return nil
+		}
+		fi, statErr := os.Stat(p)
+		if statErr != nil {
+			return nil
+		}
+		dst := filepath.Join(stage, filepath.FromSlash(relSlash))
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil {
+			return nil
+		}
+		if cpErr := copyFile(p, dst, fi.Mode()); cpErr != nil {
+			fmt.Fprintf(os.Stderr, "%s: 保留本地文件 %s 失败: %v\n", name, relSlash, cpErr)
+		}
+		return nil
+	})
 }
 
 // merge3 在临时 git 仓库里做 base/ours/theirs 三方合并。
