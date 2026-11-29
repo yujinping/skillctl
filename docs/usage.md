@@ -133,6 +133,42 @@ skillctl add handoff --repo ... --ref v0.2.5 --existing --force # 只改 pin，�
 `add` 会先验证上游目标目录存在 `SKILL.md`，再写 lock。`--existing` 用于接入已有目录：
 目录保留原样，lock 记上游树哈希，因此之后 `status` 会显示 `modified`，直到上游版本被合并进来。
 
+### sync
+
+```bash
+skillctl sync                     # 读仓库里的 config/skillctl/config.toml
+skillctl sync --dry-run           # 只打印计划
+skillctl sync --force             # 允许把整目录软链迁移成真实目录（dws 模式）
+skillctl sync --no-dws            # 本次不调 dws，全部按 git 技能链接
+```
+
+`sync` 负责把「已经 clone 下来的仓库」变成「这台机器上可用的技能安装」：
+
+1. 按 `skills.lock.json` 补齐缺失的技能目录（用 pin 的 commit 做 `git archive`，不查上游、不改 lock）；
+2. 确保安装目录可用（默认 `~/.agents/skills`）；
+3. 把交给 dws 管理的技能从安装目录里摘掉（避免 dws 写穿 git 工作区）；
+4. 调用 dws 安装官方技能（`dws skill setup --mode ... --target ... -s ...`）；
+5. 其余技能逐个建软链到仓库 `skills/<name>`，只建/修软链，不覆盖真实目录。
+
+配置文件固定在 `<root>/config/skillctl/config.toml`，随仓库入库：
+
+```toml
+[install]
+dir = "~/.agents/skills"   # 安装根目录
+link_all = true            # true: 链接 skills/ 下所有含 SKILL.md 的目录；false: 只链 lock 条目
+
+[dws]
+enabled = true             # true: 官方技能由 dws 安装，仓库不再维护副本
+bin = "~/apps/bin/dws"     # dws 路径，支持 ~
+min_version = "1.0.62"     # 低于此版本直接报错，提示先 dws upgrade
+mode = "multi"             # dws skill setup --mode
+target = "agents"          # dws skill setup --target
+skills = ["dingtalk-chat", "dingtalk-doc"]  # 必须显式列出，避免误覆盖自建技能
+```
+
+新机器一条命令的流程：装 `skillctl` → `git clone` 仓库 → `skillctl sync`。
+dws 版本不够时先 `dws upgrade`；只想用仓库副本可加 `--no-dws`。
+
 ### verify
 
 ```bash

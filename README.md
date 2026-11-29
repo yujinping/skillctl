@@ -33,6 +33,7 @@ skillctl update                 # 干净时整体替换；本地有改动会拒�
 skillctl update handoff --merge # 三方合并 base=pin / ours=工作区 / theirs=上游新版本
 skillctl check                  # CI / pre-commit：有更新退出 1
 skillctl verify                 # 不联网：frontmatter、目录、安装软链
+skillctl sync                   # 按 lock 补齐技能 + 建安装软链 + 按 config.toml 调 dws
 ```
 
 约定：技能目录固定为 `skills/<name>`，lock 在仓库根；工具只改工作区，不 commit、不 push。
@@ -46,8 +47,31 @@ skillctl verify                 # 不联网：frontmatter、目录、安装软�
 | `update` | 干净直接替换；`--merge` 三方合并；`--dry-run` 只看计划；`--to REF` 一次性指定版本 |
 | `add` | 登记上游；`--existing` 只登记已有目录；`--commit` 跟踪分支但 pin 到指定版本 |
 | `verify` | 本地校验 frontmatter、name 一致性、description 长度、`~/.agents/skills` 软链 |
+| `sync` | 按 lock 补齐缺失技能、建/修安装软链；`config/skillctl/config.toml` 可把官方技能交给 dws；`--force` 迁移整目录软链 |
 
 所有命令支持 `--root DIR` 和 `--json`。退出码：`0` 正常，`1` 有更新或拒绝执行，`2` 参数/网络/仓库错误。
+
+## 一键安装 / 同步
+
+`skillctl sync` 读仓库里的 `config/skillctl/config.toml`，把 clone 下来的仓库变成这台机器可用的技能安装：
+按 lock 补齐缺失目录、给 `~/.agents/skills` 建软链、可选调用 `dws` 安装官方技能。
+新机器只需：装 `skillctl` → clone 技能仓库 → `skillctl sync`。
+
+```toml
+[install]
+dir = "~/.agents/skills"
+link_all = true
+
+[dws]
+enabled = true
+bin = "~/apps/bin/dws"
+min_version = "1.0.62"
+mode = "multi"
+target = "agents"
+skills = ["dingtalk-chat", "dingtalk-doc"]
+```
+
+字段与迁移细节见 [docs/usage.md](docs/usage.md#sync)。
 
 ## 文档
 

@@ -129,7 +129,44 @@ d=json.load(open(sys.argv[1]))
 assert d["skills"][0]["name"]=="demo"
 EOF
 
-say "10. version 输出正式版本号"
+say "10. sync 建安装软链并调 dws 装官方技能"
+cat >"$WORK/fakedws" <<'FAKE'
+#!/bin/sh
+[ "$1" = version ] && { echo "dws version v1.0.70"; exit 0; }
+[ "$1" = skill ] && [ "$2" = setup ] || exit 1
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-s | --skill)
+		shift
+		mkdir -p "$HOME/.agents/skills/$1"
+		printf -- "---\nname: %s\ndescription: fake dws skill.\n---\n" "$1" >"$HOME/.agents/skills/$1/SKILL.md"
+		;;
+	esac
+	shift
+done
+FAKE
+chmod +x "$WORK/fakedws"
+cat >"$WORK/sync.toml" <<TOML
+[install]
+dir = "$WORK/home/.agents/skills"
+link_all = true
+
+[dws]
+enabled = true
+bin = "$WORK/fakedws"
+min_version = "1.0.62"
+mode = "multi"
+target = "agents"
+skills = ["fake-a", "fake-b"]
+TOML
+expect 0 env HOME="$WORK/home" "$BIN" sync --root "$REPO" --config "$WORK/sync.toml"
+[ -f "$WORK/home/.agents/skills/fake-a/SKILL.md" ] || fail "sync 未调用 dws 装 fake-a"
+[ -L "$WORK/home/.agents/skills/demo" ] || fail "sync 未给 demo 建软链"
+grep -q "1 新建" "$WORK/out.txt" || fail "sync 未报告新建链接"
+expect 0 env HOME="$WORK/home" "$BIN" sync --root "$REPO" --config "$WORK/sync.toml"
+grep -q "0 新建, 0 修复, 1 已存在" "$WORK/out.txt" || fail "sync 不幂等"
+
+say "11. version 输出正式版本号"
 "$BIN" --version >"$WORK/out.txt" 2>&1 || fail "version 命令执行失败"
 grep -Eq '^skillctl [0-9]+\.[0-9]+\.[0-9]+$' "$WORK/out.txt" ||
 	fail "version 不是正式版本号：$(cat "$WORK/out.txt")"

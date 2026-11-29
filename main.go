@@ -18,6 +18,7 @@ const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检�
   skillctl check   [--json] [--strict] [技能...]
   skillctl update  [--merge] [--dry-run] [--to REF] [技能...]
   skillctl add     <技能> --repo URL [--ref main] [--commit REF] [--path DIR] [--existing] [--force]
+  skillctl sync    [--config FILE] [--dry-run] [--force] [--no-dws] [--no-link]
   skillctl verify  [--json]
   skillctl version
 
@@ -28,6 +29,7 @@ const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检�
   lock 固定在 <root>/skills.lock.json，目标目录固定 <root>/skills/<技能>。
   status/check 只读；update 只改工作区，不 commit、不 push。
   update 默认拒绝覆盖本地改动，加 --merge 才做三方合并。
+  sync 按 lock 补齐文件、建安装软链，并按 config/skillctl/config.toml 调 dws 装官方技能。
 `
 
 func main() {
@@ -49,6 +51,8 @@ func run(args []string) int {
 		return cmdUpdate(rest)
 	case "add":
 		return cmdAdd(rest)
+	case "sync":
+		return cmdSync(rest)
 	case "verify":
 		return cmdVerify(rest)
 	case "version", "-v", "--version":
