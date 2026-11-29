@@ -119,6 +119,7 @@ cd ~/my-skills && skillctl sync
 | 新增自建技能 | 建 `skills/<name>/SKILL.md` → `skillctl commit --push` |
 | 删除技能 | 删目录 → `skillctl commit --push`（同名 lock 条目会一起移除，`sync` 不会复活） |
 | 升级第三方技能 | `skillctl status` 看落后情况 → `skillctl update`（本地有改动时用 `--merge`） |
+| 手动 commit 过没推送 | `skillctl commit --push`（工作区无变更时只推送） |
 | 本机安装对齐 | `skillctl sync` |
 | 换机/重装 | clone 后 `skillctl sync` |
 

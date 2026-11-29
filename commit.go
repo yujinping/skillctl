@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -25,6 +26,9 @@ type gitPlan struct {
 	Modified []changeItem `json:"modified"`
 	Lock     bool         `json:"lock"`
 	Other    []string     `json:"other,omitempty"`
+	Upstream string       `json:"upstream,omitempty"`
+	Ahead    int          `json:"ahead,omitempty"`
+	Behind   int          `json:"behind,omitempty"`
 }
 
 func (p gitPlan) empty() bool {
@@ -65,9 +69,14 @@ func cmdCommit(args []string) int {
 		return 0
 	}
 	if sha == "" {
-		if plan.empty() {
+		switch {
+		case pushed:
+			fmt.Printf("已推送 %d 个提交\n", plan.Ahead)
+		case plan.empty() && plan.Ahead == 0 && plan.Behind == 0:
 			fmt.Println("skills/ 无变更，未提交")
-		} else {
+		case plan.empty() && plan.Ahead > 0:
+			fmt.Printf("工作区无变更；有 %d 个提交未推送，加 --push 推送\n", plan.Ahead)
+		default:
 			fmt.Println("已取消")
 		}
 		return 0
@@ -116,10 +125,35 @@ func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) 
 		printGitPlan(plan)
 	}
 	if plan.empty() {
+		if plan.Ahead > 0 && push {
+			if plan.Behind > 0 {
+				return plan, "", false, fmt.Errorf("本地落后上游 %d 个提交，先 git pull 再推送", plan.Behind)
+			}
+			if !yes {
+				ok, cerr := confirm(fmt.Sprintf("推送 %d 个提交到 %s？", plan.Ahead, plan.Upstream))
+				if cerr != nil {
+					return plan, "", false, cerr
+				}
+				if !ok {
+					return plan, "", false, nil
+				}
+			}
+			if _, err := gitOutput(a.root, "push"); err != nil {
+				return plan, "", false, fmt.Errorf("推送失败: %w", err)
+			}
+			return plan, "", true, nil
+		}
 		return plan, "", false, nil
 	}
+	if push && plan.Behind > 0 {
+		return plan, "", false, fmt.Errorf("本地落后上游 %d 个提交，先 git pull 再提交/推送", plan.Behind)
+	}
 	if !yes {
-		ok, cerr := confirm(push)
+		text := "提交这些变更？"
+		if push {
+			text = "提交并推送这些变更？"
+		}
+		ok, cerr := confirm(text)
 		if cerr != nil {
 			return plan, "", false, cerr
 		}
@@ -224,7 +258,24 @@ func collectGitPlan(root string) (gitPlan, error) {
 	plan.Added = mk("added")
 	plan.Deleted = mk("deleted")
 	plan.Modified = mk("modified")
+	plan.Upstream, plan.Ahead, plan.Behind = upstreamState(root)
 	return plan, nil
+}
+
+// upstreamState 返回当前分支的上游名、领先/落后提交数；没有上游时都为空/0。
+func upstreamState(root string) (upstream string, ahead, behind int) {
+	out, err := gitOutput(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+	if err != nil {
+		return "", 0, 0
+	}
+	upstream = strings.TrimSpace(out)
+	if out, err := gitOutput(root, "rev-list", "--count", "@{u}..HEAD"); err == nil {
+		ahead, _ = strconv.Atoi(strings.TrimSpace(out))
+	}
+	if out, err := gitOutput(root, "rev-list", "--count", "HEAD..@{u}"); err == nil {
+		behind, _ = strconv.Atoi(strings.TrimSpace(out))
+	}
+	return upstream, ahead, behind
 }
 
 func (p gitPlan) subject() string {
@@ -259,6 +310,12 @@ func printGitPlan(p gitPlan) {
 		if len(p.Other) > 0 {
 			fmt.Printf("skills/ 无变更（其他文件有变更，不纳入提交：%d 个）\n", len(p.Other))
 		}
+		if p.Ahead > 0 {
+			fmt.Printf("当前分支有 %d 个提交未推送（%s）\n", p.Ahead, p.Upstream)
+		}
+		if p.Behind > 0 {
+			fmt.Printf("当前分支落后上游 %d 个提交，先 git pull\n", p.Behind)
+		}
 		return
 	}
 	fmt.Println("将提交以下技能变更：")
@@ -281,14 +338,16 @@ func printGitPlan(p gitPlan) {
 	if len(p.Other) > 0 {
 		fmt.Printf("未纳入提交: %d 个其他文件（如 %s）\n", len(p.Other), p.Other[0])
 	}
+	if p.Ahead > 0 {
+		fmt.Printf("另: 有 %d 个提交未推送（%s）\n", p.Ahead, p.Upstream)
+	}
+	if p.Behind > 0 {
+		fmt.Printf("另: 落后上游 %d 个提交，先 git pull\n", p.Behind)
+	}
 }
 
-func confirm(push bool) (bool, error) {
-	what := "提交"
-	if push {
-		what = "提交并推送"
-	}
-	fmt.Printf("%s这些变更？[y/N] ", what)
+func confirm(prompt string) (bool, error) {
+	fmt.Printf("%s [y/N] ", prompt)
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil {
 		return false, fmt.Errorf("未获得确认（非交互环境请加 --yes）")

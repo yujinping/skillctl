@@ -220,6 +220,18 @@ printf -- '---\nname: gamma\ndescription: gamma skill.\n---\n' >"$CR/skills/gamm
 [ $? -eq 2 ] || fail "非交互 commit 应退出 2"
 grep -q "未获得确认" "$WORK/out.txt" || fail "非交互 commit 未提示 --yes"
 
+say "15. 只有未推送提交时，commit 提示并可 --push 推送"
+rm -rf "$CR/skills/gamma"
+(
+	cd "$CR"
+	echo "more" >>skills/beta/SKILL.md
+	git commit -qam "manual tweak"
+)
+expect 0 "$BIN" commit --root "$CR"
+grep -q "未推送" "$WORK/out.txt" || fail "commit 未提示未推送提交"
+expect 0 "$BIN" commit --root "$CR" --push --yes
+git --git-dir="$CB" log --oneline -1 | grep -q "manual tweak" || fail "未推送提交没有推上去"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"

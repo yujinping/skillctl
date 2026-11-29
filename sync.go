@@ -241,7 +241,7 @@ func cmdSync(args []string) int {
 			}
 		}
 		if *commitFlag {
-			_, sha, did, cerr := commitSkills(a, *pushFlag, *yesFlag, false)
+			p, sha, did, cerr := commitSkills(a, *pushFlag, *yesFlag, false)
 			if cerr != nil {
 				return fail(cerr)
 			}
@@ -253,10 +253,20 @@ func cmdSync(args []string) int {
 			default:
 				fmt.Printf("已提交 %s（未推送，加 --push 推送）\n", sha)
 			}
+			if !*pushFlag && p.Ahead > 0 {
+				fmt.Printf("提示: 还有 %d 个提交未推送\n", p.Ahead)
+			}
 		} else if !*dry {
-			if p, perr := collectGitPlan(a.root); perr == nil && !p.empty() {
-				a, d, m := p.counts()
-				fmt.Printf("提示: skills/ 有本地变更（+%d -%d ~%d），运行 skillctl commit --push 提交并推送\n", a, d, m)
+			if p, perr := collectGitPlan(a.root); perr == nil {
+				ad, del, md := p.counts()
+				switch {
+				case !p.empty() && p.Ahead > 0:
+					fmt.Printf("提示: skills/ 有本地变更（+%d -%d ~%d），另有 %d 个提交未推送；运行 skillctl commit --push\n", ad, del, md, p.Ahead)
+				case !p.empty():
+					fmt.Printf("提示: skills/ 有本地变更（+%d -%d ~%d），运行 skillctl commit --push 提交并推送\n", ad, del, md)
+				case p.Ahead > 0:
+					fmt.Printf("提示: 当前分支有 %d 个提交未推送；运行 skillctl commit --push 或 git push\n", p.Ahead)
+				}
 			}
 		}
 	}
