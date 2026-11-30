@@ -14,6 +14,10 @@ import (
 	"golang.org/x/term"
 )
 
+// pushTries 是推送被远端拒绝后“自动变基再试”的最大轮数。
+// 轮数为 1 时退化成只推一次、不自动并线。
+const pushTries = 3
+
 // changeItem 是一个技能目录（或 lock 文件）在 git 工作区里的变更汇总。
 type changeItem struct {
 	Name  string `json:"name"`
@@ -95,8 +99,6 @@ func cmdCommit(args []string) int {
 	return 0
 }
 
-// commitSkills 收集计划、确认、提交并可选推送。
-// 返回 plan、提交后的短 sha（未提交为空）、是否推送。
 // interactiveGit 在交互终端里把“提交、推送”逐步问出来。用户拒绝时只提示，不报错。
 func interactiveGit(a *app) error {
 	p, err := collectGitPlan(a.root)
@@ -121,12 +123,8 @@ func interactiveGit(a *app) error {
 	if err != nil || p.Ahead == 0 {
 		return nil
 	}
-	if p.Behind > 0 {
-		fmt.Printf("提示: 有 %d 个提交未推送，但本地落后上游 %d 个提交，先 git pull\n", p.Ahead, p.Behind)
-		return nil
-	}
 	if promptYes(fmt.Sprintf("推送 %d 个提交到 %s？", p.Ahead, p.Upstream)) {
-		if _, err := gitOutput(a.root, "push"); err != nil {
+		if err := pushWithRebase(a.root, pushTries); err != nil {
 			return fmt.Errorf("推送失败: %w", err)
 		}
 		fmt.Println("已推送")
@@ -136,6 +134,8 @@ func interactiveGit(a *app) error {
 	return nil
 }
 
+// commitSkills 收集计划、确认、提交并可选推送。
+// 返回 plan、提交后的短 sha（未提交为空）、是否推送。
 func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) {
 	var plan gitPlan
 	if _, err := gitOutput(a.root, "rev-parse", "--git-dir"); err != nil {
@@ -170,9 +170,6 @@ func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) 
 	}
 	if plan.empty() {
 		if plan.Ahead > 0 && push {
-			if plan.Behind > 0 {
-				return plan, "", false, fmt.Errorf("本地落后上游 %d 个提交，先 git pull 再推送", plan.Behind)
-			}
 			if !yes {
 				ok, cerr := confirm(fmt.Sprintf("推送 %d 个提交到 %s？", plan.Ahead, plan.Upstream))
 				if cerr != nil {
@@ -182,15 +179,12 @@ func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) 
 					return plan, "", false, nil
 				}
 			}
-			if _, err := gitOutput(a.root, "push"); err != nil {
+			if err := pushWithRebase(a.root, pushTries); err != nil {
 				return plan, "", false, fmt.Errorf("推送失败: %w", err)
 			}
 			return plan, "", true, nil
 		}
 		return plan, "", false, nil
-	}
-	if push && plan.Behind > 0 {
-		return plan, "", false, fmt.Errorf("本地落后上游 %d 个提交，先 git pull 再提交/推送", plan.Behind)
 	}
 	if !yes {
 		text := "提交这些变更？"
@@ -229,7 +223,7 @@ func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) 
 	sha, _ := gitOutput(a.root, "rev-parse", "--short", "HEAD")
 	sha = strings.TrimSpace(sha)
 	if push {
-		if _, err := gitOutput(a.root, "push"); err != nil {
+		if err := pushWithRebase(a.root, pushTries); err != nil {
 			return plan, sha, false, fmt.Errorf("已本地提交 %s，但推送失败: %w", sha, err)
 		}
 		return plan, sha, true, nil
@@ -358,7 +352,7 @@ func printGitPlan(p gitPlan) {
 			fmt.Printf("当前分支有 %d 个提交未推送（%s）\n", p.Ahead, p.Upstream)
 		}
 		if p.Behind > 0 {
-			fmt.Printf("当前分支落后上游 %d 个提交，先 git pull\n", p.Behind)
+			fmt.Printf("当前分支落后上游 %d 个提交，推送时会自动变基\n", p.Behind)
 		}
 		return
 	}
@@ -386,7 +380,7 @@ func printGitPlan(p gitPlan) {
 		fmt.Printf("另: 有 %d 个提交未推送（%s）\n", p.Ahead, p.Upstream)
 	}
 	if p.Behind > 0 {
-		fmt.Printf("另: 落后上游 %d 个提交，先 git pull\n", p.Behind)
+		fmt.Printf("另: 落后上游 %d 个提交，推送时会自动变基\n", p.Behind)
 	}
 }
 
@@ -446,6 +440,70 @@ func ensureNoConflicts(root string) error {
 		return fmt.Errorf("仓库有未解决的冲突，先处理完再提交")
 	}
 	return nil
+}
+
+// pushWithRebase 推送当前分支；远端已有新提交（非快进被拒）时自动 fetch + 变基到
+// 上游后重试，最多 tries 轮。认证失败、保护分支、hook 拒绝等与并线无关的失败不重试。
+// 变基后的提示写 stderr，保持 --json 的 stdout 干净。
+func pushWithRebase(root string, tries int) error {
+	var lastErr error
+	for i := 0; i < tries; i++ {
+		if _, err := gitOutput(root, "push"); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if _, _, behind := fetchAndCount(root); behind == 0 {
+			// 不是“远端有新提交”，变基解决不了，把原始报错交回去。
+			return lastErr
+		} else if err := rebaseOntoUpstream(root); err != nil {
+			return err
+		} else {
+			fmt.Fprintf(os.Stderr, "提示: 远端有 %d 个新提交，已自动变基到上游后重试\n", behind)
+		}
+	}
+	return lastErr
+}
+
+// fetchAndCount 拉取上游引用并返回（上游名、领先、落后）。
+func fetchAndCount(root string) (upstream string, ahead, behind int) {
+	upstream, _, _ = upstreamState(root)
+	remote := "origin"
+	if strings.Contains(upstream, "/") {
+		remote = strings.SplitN(upstream, "/", 2)[0]
+	}
+	if _, err := gitOutput(root, "fetch", "--quiet", remote); err != nil {
+		return upstream, 0, 0
+	}
+	return upstreamState(root)
+}
+
+// rebaseOntoUpstream 把本地提交重放到上游之上；失败时中止变基，不让仓库停在中间态。
+func rebaseOntoUpstream(root string) error {
+	if _, err := gitOutput(root, "rebase", "--quiet", "--autostash", "@{u}"); err != nil {
+		if rebaseInProgress(root) {
+			_, _ = gitOutput(root, "rebase", "--abort")
+			return fmt.Errorf("自动变基到上游有冲突，已中止变基（本地提交仍在），"+
+				"请手动 git pull --rebase 解决后重试: %w", err)
+		}
+		return err
+	}
+	return nil
+}
+
+// rebaseInProgress 判断仓库是否停在未完成的变基过程中。
+func rebaseInProgress(root string) bool {
+	out, err := gitOutput(root, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return false
+	}
+	gitDir := strings.TrimSpace(out)
+	for _, m := range []string{"rebase-merge", "rebase-apply"} {
+		if _, err := os.Stat(filepath.Join(gitDir, m)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // gitOutput 在指定仓库里跑 git，返回 stdout；失败时带上 stderr。

@@ -21,10 +21,10 @@ expect() {
 	"$@" >"$WORK/out.txt" 2>&1
 	local got=$?
 	if [ "$got" -ne "$want" ]; then
-		fail "期望退出码 $want，实际 $got：$*"
+		fail "期望退出码 ${want}，实际 ${got}：$*"
 		sed 's/^/    /' "$WORK/out.txt"
 	else
-		ok "退出码 $got：$*"
+		ok "退出码 ${got}：$*"
 	fi
 }
 
@@ -263,10 +263,86 @@ grep -q "foo v2" "$R2/skills/foo/SKILL.md" || fail "sync 未更新到上游 v2"
 [ -f "$R2/skills/foo/upstream-new.md" ] || fail "sync 未带上上游新文件"
 grep -q "上游更新: 1" "$WORK/out.txt" || fail "sync 未报告上游更新数量"
 
+say "17. 远端有新提交时，commit --push 自动变基后推送"
+# 另一处克隆往远端加一个不碰 skills/ 的提交，本地不 fetch，直接推送必然被拒。
+git clone -q "$CB" "$WORK/other"
+(
+	cd "$WORK/other"
+	git config user.email e2e@test.local
+	git config user.name e2e
+	mkdir -p config
+	printf 'x = 1\n' >config/app.toml
+	git add -A
+	git commit -qm "remote: 改配置"
+	git push -q origin main
+)
+printf 'more beta\n' >>"$CR/skills/beta/SKILL.md"
+expect 0 "$BIN" commit --root "$CR" --push --yes
+grep -q "自动变基" "$WORK/out.txt" || fail "commit --push 未自动变基"
+git --git-dir="$CB" log --oneline | grep -q "同步本机技能变更" || fail "自动变基后未推送上去"
+git --git-dir="$CB" log --oneline | grep -q "remote: 改配置" || fail "自动变基丢失了远端提交"
+[ "$(git --git-dir="$CB" rev-parse HEAD^)" = "$(cd "$WORK/other" && git rev-parse HEAD)" ] ||
+	fail "自动变基后历史不是线性的"
+[ -z "$(cd "$CR" && git status --porcelain)" ] || fail "自动变基后工作区不干净"
+[ -e "$CR/.git/rebase-merge" ] && fail "自动变基后仓库停在 rebase 中间态"
+
+say "18. 自动变基遇到冲突：报错并中止变基，仓库不停在中间态"
+(
+	cd "$WORK/other"
+	git pull -q --rebase origin main
+	mkdir -p skills/beta
+	printf -- '---\nname: beta\ndescription: beta from remote.\n---\n' >skills/beta/SKILL.md
+	git add -A
+	git commit -qm "remote: 改 beta"
+	git push -q origin main
+)
+printf -- '---\nname: beta\ndescription: beta from local.\n---\n' >"$CR/skills/beta/SKILL.md"
+expect 2 "$BIN" commit --root "$CR" --push --yes
+grep -q "自动变基到上游有冲突，已中止变基" "$WORK/out.txt" || fail "变基冲突时未给出中止提示"
+[ -e "$CR/.git/rebase-merge" ] && fail "变基冲突后仓库停在 rebase 中间态"
+[ -z "$(cd "$CR" && git status --porcelain)" ] || fail "变基冲突后工作区不干净"
+git --git-dir="$CB" log --oneline -1 | grep -q "remote: 改 beta" || fail "变基冲突时远端被改写"
+
+say "19. 自动变基用 autostash 保住未提交的其他文件"
+A="$WORK/asrepo"
+B="$WORK/asremote.git"
+mkdir -p "$A/skills/one"
+git init -q --bare "$B"
+git --git-dir="$B" symbolic-ref HEAD refs/heads/main
+(
+	cd "$A"
+	git init -q -b main
+	git config user.email e2e@test.local
+	git config user.name e2e
+	git remote add origin "$B"
+	printf '{"version":1,"skills":[]}\n' >skills.lock.json
+	printf 'notes\n' >notes.md
+	printf -- '---\nname: one\ndescription: one skill.\n---\n' >skills/one/SKILL.md
+	git add -A
+	git commit -qm init
+	git push -qu origin main
+)
+git clone -q "$B" "$WORK/asother"
+(
+	cd "$WORK/asother"
+	git config user.email e2e@test.local
+	git config user.name e2e
+	printf 'x = 1\n' >config.toml
+	git add -A
+	git commit -qm "remote: 加配置"
+	git push -q origin main
+)
+printf -- '---\nname: one\ndescription: one skill v2.\n---\n' >"$A/skills/one/SKILL.md"
+printf 'dirty\n' >>"$A/notes.md"
+expect 0 "$BIN" commit --root "$A" --push --yes
+grep -q "自动变基" "$WORK/out.txt" || fail "autostash 场景未自动变基"
+grep -q dirty "$A/notes.md" || fail "自动变基丢失了未提交的本地改动"
+git --git-dir="$B" log --oneline -1 | grep -q "同步本机技能变更" || fail "autostash 场景未推送上去"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"
 	exit 1
 fi
 echo
-echo "全部通过（工作目录 $WORK）"
+echo "全部通过（工作目录 ${WORK}）"

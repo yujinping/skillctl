@@ -32,6 +32,7 @@ const usageText = `skillctl — 技能 vendor 管理（lock 入库、dirty 检�
   update 默认拒绝覆盖本地改动，加 --merge 才做三方合并。
   sync 按 lock 补齐文件、建安装软链，并按 config/skillctl/config.toml 调 dws 装官方技能。
   commit 只把 skills/ 与 skills.lock.json 的变更提交（--push 才推送），提交前默认要求确认。
+  推送被远端拒绝时会自动 fetch + 变基后重推；变基有冲突则中止并提示手动处理。
 `
 
 func main() {
