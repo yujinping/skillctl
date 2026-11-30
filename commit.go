@@ -124,10 +124,17 @@ func interactiveGit(a *app) error {
 		return nil
 	}
 	if promptYes(fmt.Sprintf("推送 %d 个提交到 %s？", p.Ahead, p.Upstream)) {
-		if err := pushWithRebase(a.root, pushTries); err != nil {
+		rebased, err := pushWithRebase(a.root, pushTries)
+		if err != nil {
 			return fmt.Errorf("推送失败: %w", err)
 		}
-		fmt.Println("已推送")
+		if rebased {
+			if sha, serr := gitOutput(a.root, "rev-parse", "--short", "HEAD"); serr == nil {
+				fmt.Printf("已推送（变基后提交 %s）\n", strings.TrimSpace(sha))
+			}
+		} else {
+			fmt.Println("已推送")
+		}
 	} else {
 		fmt.Printf("提示: 有 %d 个提交未推送，可稍后运行 skillctl commit --push\n", p.Ahead)
 	}
@@ -179,7 +186,7 @@ func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) 
 					return plan, "", false, nil
 				}
 			}
-			if err := pushWithRebase(a.root, pushTries); err != nil {
+			if _, err := pushWithRebase(a.root, pushTries); err != nil {
 				return plan, "", false, fmt.Errorf("推送失败: %w", err)
 			}
 			return plan, "", true, nil
@@ -223,8 +230,15 @@ func commitSkills(a *app, push, yes, quiet bool) (gitPlan, string, bool, error) 
 	sha, _ := gitOutput(a.root, "rev-parse", "--short", "HEAD")
 	sha = strings.TrimSpace(sha)
 	if push {
-		if err := pushWithRebase(a.root, pushTries); err != nil {
+		rebased, err := pushWithRebase(a.root, pushTries)
+		if err != nil {
 			return plan, sha, false, fmt.Errorf("已本地提交 %s，但推送失败: %w", sha, err)
+		}
+		if rebased {
+			// 变基改写了刚提交的提交号，对外报告真实的那一个。
+			if out, rerr := gitOutput(a.root, "rev-parse", "--short", "HEAD"); rerr == nil {
+				sha = strings.TrimSpace(out)
+			}
 		}
 		return plan, sha, true, nil
 	}
@@ -445,24 +459,25 @@ func ensureNoConflicts(root string) error {
 // pushWithRebase 推送当前分支；远端已有新提交（非快进被拒）时自动 fetch + 变基到
 // 上游后重试，最多 tries 轮。认证失败、保护分支、hook 拒绝等与并线无关的失败不重试。
 // 变基后的提示写 stderr，保持 --json 的 stdout 干净。
-func pushWithRebase(root string, tries int) error {
+func pushWithRebase(root string, tries int) (rebased bool, err error) {
 	var lastErr error
 	for i := 0; i < tries; i++ {
-		if _, err := gitOutput(root, "push"); err == nil {
-			return nil
+		if _, perr := gitOutput(root, "push"); perr == nil {
+			return rebased, nil
 		} else {
-			lastErr = err
+			lastErr = perr
 		}
 		if _, _, behind := fetchAndCount(root); behind == 0 {
 			// 不是“远端有新提交”，变基解决不了，把原始报错交回去。
-			return lastErr
-		} else if err := rebaseOntoUpstream(root); err != nil {
-			return err
+			return rebased, lastErr
+		} else if rerr := rebaseOntoUpstream(root); rerr != nil {
+			return rebased, rerr
 		} else {
+			rebased = true
 			fmt.Fprintf(os.Stderr, "提示: 远端有 %d 个新提交，已自动变基到上游后重试\n", behind)
 		}
 	}
-	return lastErr
+	return rebased, lastErr
 }
 
 // fetchAndCount 拉取上游引用并返回（上游名、领先、落后）。
