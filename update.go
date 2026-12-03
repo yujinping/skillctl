@@ -59,7 +59,32 @@ func cmdUpdate(args []string) int {
 
 	idxs, unknown := a.selectEntries(fs.Args())
 	if len(idxs) == 0 && len(unknown) == 0 {
-		fmt.Println("lock 中没有登记任何技能")
+		// lock 可能刚被 builtin 对账清空（删掉最后一个自建技能），改动仍要落盘。
+		wrote := changed && !noWrite
+		if wrote {
+			if err := a.saveLock(); err != nil {
+				return fail(err)
+			}
+		}
+		if *jsonOut {
+			printJSON(struct {
+				Root     string `json:"root"`
+				Changed  bool   `json:"changed"`
+				BuiltinA int    `json:"builtin_added,omitempty"`
+				BuiltinU int    `json:"builtin_updated,omitempty"`
+				BuiltinD int    `json:"builtin_removed,omitempty"`
+				Check    bool   `json:"check,omitempty"`
+				DryRun   bool   `json:"dry_run,omitempty"`
+			}{a.root, changed, added, updatedBuiltin, removed, *check, *dry})
+		} else {
+			fmt.Println("lock 中没有登记任何技能")
+			if wrote {
+				fmt.Printf("lock 已更新，记得提交并推送：git add %s skills/ && git commit -m \"更新技能\" && git push\n", lockFileName)
+			}
+		}
+		if *check && changed {
+			return 1
+		}
 		return 0
 	}
 
@@ -196,10 +221,8 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 		}
 		return 0, 0, 0, fmt.Errorf("读取 skills/ 失败: %w", rerr)
 	}
-	if len(entries) == 0 && a.hasBuiltin() {
-		fmt.Fprintln(os.Stderr, "提示: skills/ 为空，跳过 builtin 清理（避免误删 lock 条目）")
-		return 0, 0, 0, nil
-	}
+	// skills/ 存在但为空，说明最后一个自建技能也被删了（git 不保存空目录，
+	// 所以空目录不可能是“只签出 lock”的仓库造成的），照常移除 builtin 条目。
 
 	seen := map[string]bool{}
 	{
@@ -260,15 +283,6 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 	}
 	a.lock.Skills = kept
 	return added, updated, removed, nil
-}
-
-func (a *app) hasBuiltin() bool {
-	for _, e := range a.lock.Skills {
-		if e.builtin() {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *app) updateRegistry(e *Entry, to string, dry, quiet bool) (bool, error) {

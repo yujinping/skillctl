@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -26,6 +28,8 @@ func cmdSync(args []string) int {
 	dir := fs.String("dir", "", "安装目录（默认配置 [install].dir）")
 	cfgPath := fs.String("config", "", "配置文件（默认仓库 config 或 ~/.config/skills/config.toml）")
 	dry := fs.Bool("dry-run", false, "只显示计划，不改文件")
+	prune := fs.Bool("prune", true, "清理安装目录中已不在 lock 里的技能（默认开启）")
+	noPrune := fs.Bool("no-prune", false, "关闭清理，保留 lock 之外的已装技能")
 	jobsFlag := fs.Int("jobs", 0, "并发数（默认自动，1~9）")
 	if !parseOrFail(fs, args) {
 		return 2
@@ -251,6 +255,66 @@ func cmdSync(args []string) int {
 		}
 	}
 
+	// 清理：只删“上次 sync 装过、本次 lock 已不再包含”的目录；
+	// 没有本地记录时只安装，不删除任何东西。
+	pruned := []string{}
+	pruneEnabled := *prune && !*noPrune
+	lockNames := make(map[string]bool, len(plan))
+	for _, e := range plan {
+		lockNames[e.Name] = true
+	}
+	managed, hadManifest, merr := readManifest(installDir)
+	if merr != nil {
+		return fail(merr)
+	}
+	preserveManifest := pruneEnabled && hadManifest && len(plan) == 0 && len(managed) > 0
+	if pruneEnabled && hadManifest {
+		if preserveManifest {
+			if !*jsonOut {
+				fmt.Fprintln(os.Stderr, "提示: lock 中没有技能，跳过清理（避免误删安装目录）")
+			}
+		} else {
+			for name := range managed {
+				if lockNames[name] || !nameRe.MatchString(name) {
+					continue
+				}
+				target := filepath.Join(installDir, name)
+				if _, lerr := os.Lstat(target); lerr != nil {
+					if os.IsNotExist(lerr) {
+						continue
+					}
+					return fail(lerr)
+				}
+				if *dry {
+					pruned = append(pruned, name)
+					if !*jsonOut {
+						fmt.Printf("%s: 将清理（不在 lock 中）\n", name)
+					}
+					continue
+				}
+				if rerr := os.RemoveAll(target); rerr != nil {
+					fmt.Fprintf(os.Stderr, "%s: 清理失败: %v\n", name, rerr)
+					failed = true
+					continue
+				}
+				pruned = append(pruned, name)
+				if !*jsonOut {
+					fmt.Printf("%s: 已清理（不在 lock 中）\n", name)
+				}
+			}
+			sort.Strings(pruned)
+		}
+	}
+	if !*dry && !preserveManifest {
+		names := make([]string, 0, len(plan))
+		for _, e := range plan {
+			names = append(names, e.Name)
+		}
+		if werr := writeManifest(installDir, names); werr != nil {
+			return fail(werr)
+		}
+	}
+
 	if *jsonOut {
 		printJSON(struct {
 			Mode       string     `json:"mode"` // local | remote
@@ -259,8 +323,9 @@ func cmdSync(args []string) int {
 			Commit     string     `json:"commit,omitempty"`
 			InstallDir string     `json:"install_dir"`
 			DryRun     bool       `json:"dry_run,omitempty"`
+			Pruned     []string   `json:"pruned,omitempty"`
 			Skills     []syncItem `json:"skills"`
-		}{syncMode(remoteMode), repo, refVal, remoteCommit, installDir, *dry, results})
+		}{syncMode(remoteMode), repo, refVal, remoteCommit, installDir, *dry, pruned, results})
 	} else {
 		installed := 0
 		for _, r := range results {
@@ -277,9 +342,14 @@ func cmdSync(args []string) int {
 			if installed > 0 {
 				fmt.Printf("已安装 %d 个技能，安装目录 %s\n", installed, installDir)
 			}
+			if len(pruned) > 0 {
+				fmt.Printf("已清理 %d 个不在 lock 中的技能: %s\n", len(pruned), strings.Join(pruned, ", "))
+			}
 			if failed {
 				fmt.Printf("失败 %d 个，见上方错误；修好后重跑 skills sync\n", len(results)-installed)
 			}
+		} else if len(pruned) > 0 {
+			fmt.Printf("将清理 %d 个不在 lock 中的技能: %s\n", len(pruned), strings.Join(pruned, ", "))
 		}
 	}
 	if failed {

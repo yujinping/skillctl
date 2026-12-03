@@ -17,7 +17,7 @@ const usageText = `skills — 技能同步（lock 入库、update 刷新、sync 
 用法:
   skills add    <技能> [--repo URL] [--registry URL] [--ref REF] [--path DIR] [--commit SHA] [--vendor] [--existing] [--force]
   skills update [--dry-run] [--merge] [--to REF] [--migrate] [--yes] [--check] [--jobs N] [技能...]
-  skills sync   [--dry-run] [--from URL] [--ref REF] [--dir DIR] [--config FILE] [--jobs N]
+  skills sync   [--dry-run] [--from URL] [--ref REF] [--dir DIR] [--config FILE] [--jobs N] [--no-prune]
   skills version | help
 
 通用参数:
@@ -27,9 +27,11 @@ const usageText = `skills — 技能同步（lock 入库、update 刷新、sync 
   skills.lock.json 是唯一清单：registry 从官方仓库拉，builtin 是仓库里的 skills/<name>，
   vendor 是仓库里的副本。update 只刷新 lock 与 vendor 副本，不碰安装目录；
   sync 只把 lock 强制部署到安装目录，遇到软链会删除软链并写入真实目录。
+  sync 默认清理“上次装过、但已不在 lock 里”的技能（靠安装目录的 .skills-manifest.json
+  记录，不碰手工放的目录）；没有本地记录时只安装不删除；--no-prune 可关闭清理。
   作者机：add/update 后用 git 自己提交推送；消费机：sync 加 --from 或配置 [remote] repo。
   update 每次都对账 skills/：新目录自动登记为 builtin，目录已删除的条目自动移除；
-  没有 skills/ 或目录为空时跳过清理，避免只签出 lock 的仓库误删。
+  没有 skills/ 目录时跳过清理，避免只签出 lock 的仓库误删。
   update / sync 默认按 CPU 数自动并发（最多 9 路，--jobs 可显式指定 1~9），
   进度按实际开始顺序打到 stderr。
 `

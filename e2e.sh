@@ -170,6 +170,53 @@ assert d["mode"]=="local"
 assert len(d["skills"])>0
 EOF
 
+say "13. sync 默认清理 lock 中已删除的技能"
+expect 0 "$BIN" sync --root "$REPO" --dir "$WORK/install-prune"
+[ -f "$WORK/install-prune/another/SKILL.md" ] || fail "初始未安装 another"
+[ -f "$WORK/install-prune/.skills-manifest.json" ] || fail "未写入安装记录"
+rm -rf "$REPO/skills/another"
+expect 0 "$BIN" update --root "$REPO"
+grep -q '"name": "another"' "$REPO/skills.lock.json" && fail "another 未从 lock 移除"
+expect 0 "$BIN" sync --root "$REPO" --dir "$WORK/install-prune"
+[ -e "$WORK/install-prune/another" ] && fail "默认未清理 another"
+[ -f "$WORK/install-prune/remote/SKILL.md" ] || fail "清理误删 lock 内技能"
+mkdir -p "$WORK/install-prune/handmade"
+echo keep >"$WORK/install-prune/handmade/x"
+expect 0 "$BIN" sync --root "$REPO" --dir "$WORK/install-prune"
+[ -f "$WORK/install-prune/handmade/x" ] || fail "清理删除了非 manifest 目录"
+
+say "14. --no-prune 保留 lock 外已装技能"
+expect 0 "$BIN" sync --root "$REPO" --dir "$WORK/install-noprune"
+[ -d "$WORK/install-noprune/local" ] || fail "初始未安装 local"
+rm -rf "$REPO/skills/local"
+expect 0 "$BIN" update --root "$REPO"
+grep -q '"name": "local"' "$REPO/skills.lock.json" && fail "local 未从 lock 移除"
+expect 0 "$BIN" sync --root "$REPO" --dir "$WORK/install-noprune" --no-prune
+[ -d "$WORK/install-noprune/local" ] || fail "--no-prune 仍然删除了 local"
+
+say "15. 没有安装记录的旧目录不做清理"
+mkdir -p "$WORK/install-legacy/stranger"
+expect 0 "$BIN" sync --root "$REPO" --dir "$WORK/install-legacy"
+[ -d "$WORK/install-legacy/stranger" ] || fail "无记录时误删陌生目录"
+[ -f "$WORK/install-legacy/remote/SKILL.md" ] || fail "legacy 目录未安装"
+
+say "16. 删掉最后一个自建技能后 lock 清空"
+mkdir -p "$WORK/last/skills/solo"
+git init -q -b main "$WORK/last"
+cat >"$WORK/last/skills/solo/SKILL.md" <<'SKILL'
+---
+name: solo
+description: solo
+---
+v
+SKILL
+expect 0 "$BIN" update --root "$WORK/last"
+grep -q '"name": "solo"' "$WORK/last/skills.lock.json" || fail "solo 未登记"
+rm -rf "$WORK/last/skills/solo"
+expect 0 "$BIN" update --root "$WORK/last"
+grep -q '"name": "solo"' "$WORK/last/skills.lock.json" && fail "最后一个条目未从 lock 移除"
+[ -f "$WORK/last/skills.lock.json" ] || fail "lock 文件被删除"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"
