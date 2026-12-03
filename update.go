@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 var errUpdateCancelled = errors.New("已取消")
@@ -42,19 +41,19 @@ func cmdUpdate(args []string) int {
 	failed := false
 	quiet := *jsonOut
 
-	// 只在“更新全部”时重建 builtin；指定技能时不动其他条目。
+	// 每次 update 都对账 skills/ 与 lock 里的 builtin 条目：
+	// 新目录自动登记、内容变更刷新 hash、目录已删除的条目自动移除。
+	// （vendor/registry 目录只标记为“存在”，由各自逻辑维护。）
 	var added, updatedBuiltin, removed int
-	if fs.NArg() == 0 {
-		var berr error
-		added, updatedBuiltin, removed, berr = a.rebuildBuiltin()
-		if berr != nil {
-			return fail(berr)
-		}
-		if added+updatedBuiltin+removed > 0 {
-			changed = true
-			if !*jsonOut {
-				fmt.Printf("builtin: +%d ~%d -%d\n", added, updatedBuiltin, removed)
-			}
+	var berr error
+	added, updatedBuiltin, removed, berr = a.rebuildBuiltin()
+	if berr != nil {
+		return fail(berr)
+	}
+	if added+updatedBuiltin+removed > 0 {
+		changed = true
+		if !quiet {
+			fmt.Printf("builtin: +%d ~%d -%d\n", added, updatedBuiltin, removed)
 		}
 	}
 
@@ -95,21 +94,22 @@ func cmdUpdate(args []string) int {
 	sem := make(chan struct{}, jobs)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var started atomic.Int64
+	progress := 0
 	for _, i := range idxs {
 		if a.lock.Skills[i].builtin() {
 			continue
 		}
+		progress++
 		wg.Add(1)
 		sem <- struct{}{}
+		if !quiet {
+			e := a.lock.Skills[i]
+			fmt.Fprintf(os.Stderr, "[%d/%d] %s（%s）\n", progress, progressTotal, e.Name, sourceOf(e))
+		}
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			e := &a.lock.Skills[i]
-			if !quiet {
-				n := started.Add(1)
-				fmt.Fprintf(os.Stderr, "[%d/%d] %s（%s）\n", n, progressTotal, e.Name, sourceOf(*e))
-			}
 			var ch bool
 			var uerr error
 			if e.remote() {
@@ -187,13 +187,22 @@ func cmdUpdate(args []string) int {
 // rebuildBuiltin 扫描仓库里的 skills/，把自建技能登记/刷新/移除到 lock。
 // vendor 目录（已有 vendor 条目）不动；registry 条目不处理。
 func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
-	dirs := map[string]bool{}
 	skillsRoot := filepath.Join(a.root, "skills")
 	entries, rerr := os.ReadDir(skillsRoot)
-	if rerr != nil && !os.IsNotExist(rerr) {
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			// 没有 skills/ 目录（例如只签出 lock 的消费仓库）：不碰 builtin。
+			return 0, 0, 0, nil
+		}
 		return 0, 0, 0, fmt.Errorf("读取 skills/ 失败: %w", rerr)
 	}
-	if rerr == nil {
+	if len(entries) == 0 && a.hasBuiltin() {
+		fmt.Fprintln(os.Stderr, "提示: skills/ 为空，跳过 builtin 清理（避免误删 lock 条目）")
+		return 0, 0, 0, nil
+	}
+
+	seen := map[string]bool{}
+	{
 		for _, de := range entries {
 			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
 				continue
@@ -202,14 +211,15 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 			if !nameRe.MatchString(name) {
 				continue
 			}
+			seen[name] = true
 			dir := a.dest(name)
 			if !isFile(filepath.Join(dir, "SKILL.md")) {
+				// 目录还在但缺 SKILL.md：保留 lock 条目，等用户补齐。
 				continue
 			}
 			i, ok := a.lock.find(name)
 			if ok && !a.lock.Skills[i].builtin() {
 				// vendor / registry 的目录由各自逻辑维护，update 不校验也不改。
-				dirs[name] = true
 				continue
 			}
 			if verr := validateSkillDir(dir, name); verr != nil {
@@ -219,7 +229,6 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 			if herr != nil {
 				return 0, 0, 0, fmt.Errorf("%s: 计算目录哈希失败: %w", name, herr)
 			}
-			dirs[name] = true
 			if !ok {
 				a.lock.Skills = append(a.lock.Skills, Entry{
 					Name:     name,
@@ -243,7 +252,7 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 
 	kept := a.lock.Skills[:0]
 	for _, e := range a.lock.Skills {
-		if e.builtin() && !dirs[e.Name] {
+		if e.builtin() && !seen[e.Name] {
 			removed++
 			continue
 		}
@@ -251,6 +260,15 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 	}
 	a.lock.Skills = kept
 	return added, updated, removed, nil
+}
+
+func (a *app) hasBuiltin() bool {
+	for _, e := range a.lock.Skills {
+		if e.builtin() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *app) updateRegistry(e *Entry, to string, dry, quiet bool) (bool, error) {

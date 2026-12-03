@@ -28,6 +28,8 @@ const usageText = `skills — 技能同步（lock 入库、update 刷新、sync 
   vendor 是仓库里的副本。update 只刷新 lock 与 vendor 副本，不碰安装目录；
   sync 只把 lock 强制部署到安装目录，遇到软链会删除软链并写入真实目录。
   作者机：add/update 后用 git 自己提交推送；消费机：sync 加 --from 或配置 [remote] repo。
+  update 每次都对账 skills/：新目录自动登记为 builtin，目录已删除的条目自动移除；
+  没有 skills/ 或目录为空时跳过清理，避免只签出 lock 的仓库误删。
   update / sync 默认按 CPU 数自动并发（最多 9 路，--jobs 可显式指定 1~9），
   进度按实际开始顺序打到 stderr。
 `

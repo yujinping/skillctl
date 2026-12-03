@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 )
 
 type syncItem struct {
@@ -228,18 +227,18 @@ func cmdSync(args []string) int {
 		}
 	} else {
 		var wg sync.WaitGroup
-		var started atomic.Int64
 		sem := make(chan struct{}, jobs)
+		progress := 0
 		for i, e := range plan {
+			progress++
 			wg.Add(1)
 			sem <- struct{}{}
+			if !*jsonOut {
+				fmt.Fprintf(os.Stderr, "[%d/%d] %s（%s）\n", progress, len(plan), e.Name, sourceOf(e))
+			}
 			go func(i int, e Entry) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if !*jsonOut {
-					n := started.Add(1)
-					fmt.Fprintf(os.Stderr, "[%d/%d] %s（%s）\n", n, len(plan), e.Name, sourceOf(e))
-				}
 				results[i] = runOne(e)
 			}(i, e)
 		}
