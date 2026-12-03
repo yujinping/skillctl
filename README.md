@@ -87,15 +87,17 @@ skills sync
 - 从远端 `ref` 读 `skills.lock.json`，按 lock 拉取；
 - `builtin` / `vendor` 从同一个远端快照取，`registry` 从官方仓库取；
 - **强制覆盖**安装目录：被管控的技能如果是软链，删除软链，写真实目录；
-- 不合并、不备份、不删除 lock 之外的目录。
+- **默认清理**：删除“上次由 `sync` 装过、但已不在 lock 里”的技能（靠安装目录的
+  `.skills-manifest.json` 记录）；手工放进安装目录的目录不动，`--no-prune` 可关闭；
+- 不合并、不备份。
 
 ## 命令
 
 | 命令 | 作用 |
 | --- | --- |
 | `add` | 登记技能：集合站索引 / `--repo` / `--vendor` / `--existing` |
-| `update` | 刷新 lock：registry pin、builtin hash、vendor 副本；`--migrate` 把 vendor 转 registry |
-| `sync` | 按 lock 部署到安装目录；`--from` 走远端，默认读配置 |
+| `update` | 刷新 lock：扫描 builtin、registry pin、vendor 副本；`--migrate` 把 vendor 转 registry |
+| `sync` | 按 lock 部署到安装目录并清理已移除的技能；`--from` 走远端，默认读配置 |
 
 ```bash
 skills update --dry-run      # 看计划
@@ -104,6 +106,8 @@ skills update --migrate      # vendor -> registry，删除仓库副本（需 --y
 skills sync --dry-run        # 看部署计划
 skills sync --from URL       # 临时覆盖远端仓库
 skills sync --dir DIR        # 临时覆盖安装目录
+skills sync --no-prune       # 保留 lock 之外的已装技能
+skills update --jobs 9       # 并发数（默认按 CPU 数自动，1~9）
 ```
 
 所有命令支持 `--root DIR`；`update` / `sync` 支持 `--json`。
@@ -159,7 +163,8 @@ ref  = "main"
 
 - `sync` 是强制部署：直接改 `~/.agents/skills` 的内容会在下次 `sync` 被覆盖；要改请改仓库里的 `skills/<name>`，跑 `update` 再 `sync`。
 - `builtin` 的 `tree_hash` 由 `update` 维护；绕过 `skills update` 直接 git commit 可能导致 lock 与内容不一致，`sync` 会报错。
-- 不做 prune：远端删掉的技能不会自动从安装目录删除。
+- `sync` 默认只清理“自己装过、且已不在 lock 里”的技能；首次运行或没有
+  `.skills-manifest.json` 时只安装不删除，手工放的目录永远不动。
 - 私有 HTTPS 仓库请先配置 git credential helper；skills 不会交互式询问密码。
 - 镜像缓存在 `~/.cache/skills/mirrors`（`SKILLS_CACHE` 可覆盖），删除后会重建。
 

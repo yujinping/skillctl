@@ -87,9 +87,10 @@ skills update --migrate --yes  # 非交互环境
 
 顺序：
 
-1. **重建 builtin**：扫描 `skills/`，含 `SKILL.md` 的目录
+1. **重建 builtin**：扫描 `skills/`，只登记含有效 `SKILL.md` 的目录
    - 新目录 → 加 `source: "builtin"` + `tree_hash`；
    - 已有 builtin 且内容变化 → 刷新 `tree_hash`；
+   - 空目录、缺 `SKILL.md`、frontmatter 不合法 → 不登记；原本登记过的条目一并移除；
    - 目录被删除 → 移除条目；
    - 已有 vendor 条目的目录不动。
 2. **migrate**（可选）：vendor 条目改为 registry，删除仓库副本；安装目录由 `sync` 重建。
@@ -98,7 +99,8 @@ skills update --migrate --yes  # 非交互环境
    - vendor：更新仓库副本；本地有改动默认拒绝，`--merge` 三方合并。
 
 `update` 不保存安装目录的任何东西。`--check` / `--dry-run` 都不写文件；
-`--check` 有变化退出 1，`--dry-run` 退出 0。
+`--check` 有变化退出 1，`--dry-run` 退出 0。registry / vendor 的刷新用工作池并发，
+`--jobs N` 指定并发数（默认按 CPU 数自动，范围 1~9）。
 
 ## sync
 
@@ -117,7 +119,9 @@ skills sync                    # 用 ~/.config/skills/config.toml 的 [remote]
 - **消费模式**：`--from` 或用户配置 `[remote].repo` 时，从远端 `ref` 的一个 commit
   读 lock + `builtin/vendor` 快照；`registry` 从官方仓库拉取。
 - **强制部署**：目标已存在就替换；目标或安装根是软链时，先删除软链，再写真实目录。
-- 不合并、不备份、不删除 lock 之外的目录。
+- **默认清理**：只删“上次 `sync` 装过、本次 lock 已没有”的技能；托管集合记在
+  安装目录的 `.skills-manifest.json`，没有该文件时只安装不删除；`--no-prune` 关闭清理。
+- 不合并、不备份。
 - `builtin` 会校验 `tree_hash` 与 lock 一致；不一致会报错并提示先 `update`。
 - 只读消费：直接改安装目录的内容，下次 `sync` 会被覆盖。
 
@@ -168,7 +172,8 @@ ref  = "main"
 
 ## 限制
 
-- 不做 prune：远端删掉的技能不会自动从安装目录删除。
+- 清理依赖 `.skills-manifest.json`：删掉该文件后，旧技能不会被自动清理。
+- 清理发生在安装之后；`--dry-run` 只列出“将清理”不落盘。
 - `sync` 覆盖安装目录，不保护本地改动；需要定制请改仓库。
 - `builtin` 不 pin commit；要可复现就给聚合仓库打 tag，消费端 `--ref`。
 - 绕过 `skills update` 直接 commit 会让 `tree_hash` 与内容不一致，`sync` 会报错。
