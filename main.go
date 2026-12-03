@@ -31,6 +31,7 @@ const usageText = `skills — 技能同步（lock 入库、update 刷新、sync 
   记录，不碰手工放的目录）；没有本地记录时只安装不删除；--no-prune 可关闭清理。
   作者机：add/update 后用 git 自己提交推送；消费机：sync 加 --from 或配置 [remote] repo。
   update 每次都对账 skills/：新目录自动登记为 builtin，目录已删除的条目自动移除；
+  没有有效 SKILL.md 的空目录/草稿目录不登记，原本登记过的条目也会随之移除；
   没有 skills/ 目录时跳过清理，避免只签出 lock 的仓库误删。
   update / sync 默认按 CPU 数自动并发（最多 9 路，--jobs 可显式指定 1~9），
   进度按实际开始顺序打到 stderr。

@@ -217,6 +217,24 @@ expect 0 "$BIN" update --root "$WORK/last"
 grep -q '"name": "solo"' "$WORK/last/skills.lock.json" && fail "最后一个条目未从 lock 移除"
 [ -f "$WORK/last/skills.lock.json" ] || fail "lock 文件被删除"
 
+say "17. 空目录与无效 SKILL.md 不登记"
+mkdir -p "$WORK/empty/skills/good" "$WORK/empty/skills/hollow"
+git init -q -b main "$WORK/empty"
+cat >"$WORK/empty/skills/good/SKILL.md" <<'SKILL'
+---
+name: good
+description: good
+---
+v
+SKILL
+: >"$WORK/empty/skills/hollow/SKILL.md"
+expect 0 "$BIN" update --root "$WORK/empty"
+grep -q '"name": "good"' "$WORK/empty/skills.lock.json" || fail "有效技能未登记"
+grep -q '"name": "hollow"' "$WORK/empty/skills.lock.json" && fail "空的 SKILL.md 被登记"
+rm -f "$WORK/empty/skills/good/SKILL.md"
+expect 0 "$BIN" update --root "$WORK/empty"
+grep -q '"name": "good"' "$WORK/empty/skills.lock.json" && fail "删掉 SKILL.md 后条目未移除"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo
 	echo "有失败项"

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -45,10 +46,15 @@ func cmdUpdate(args []string) int {
 	// 新目录自动登记、内容变更刷新 hash、目录已删除的条目自动移除。
 	// （vendor/registry 目录只标记为“存在”，由各自逻辑维护。）
 	var added, updatedBuiltin, removed int
+	var skipped []string
 	var berr error
-	added, updatedBuiltin, removed, berr = a.rebuildBuiltin()
+	added, updatedBuiltin, removed, skipped, berr = a.rebuildBuiltin()
 	if berr != nil {
 		return fail(berr)
+	}
+	if len(skipped) > 0 && !quiet {
+		sort.Strings(skipped)
+		fmt.Fprintf(os.Stderr, "跳过 %d 个空目录/无效技能（缺少 SKILL.md 或 frontmatter 不合法）: %s\n", len(skipped), strings.Join(skipped, ", "))
 	}
 	if added+updatedBuiltin+removed > 0 {
 		changed = true
@@ -210,16 +216,17 @@ func cmdUpdate(args []string) int {
 }
 
 // rebuildBuiltin 扫描仓库里的 skills/，把自建技能登记/刷新/移除到 lock。
+// 没有有效 SKILL.md 的目录不登记；若它原本是 builtin，条目一并移除。
 // vendor 目录（已有 vendor 条目）不动；registry 条目不处理。
-func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
+func (a *app) rebuildBuiltin() (added, updated, removed int, skipped []string, err error) {
 	skillsRoot := filepath.Join(a.root, "skills")
 	entries, rerr := os.ReadDir(skillsRoot)
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
 			// 没有 skills/ 目录（例如只签出 lock 的消费仓库）：不碰 builtin。
-			return 0, 0, 0, nil
+			return 0, 0, 0, nil, nil
 		}
-		return 0, 0, 0, fmt.Errorf("读取 skills/ 失败: %w", rerr)
+		return 0, 0, 0, nil, fmt.Errorf("读取 skills/ 失败: %w", rerr)
 	}
 	// skills/ 存在但为空，说明最后一个自建技能也被删了（git 不保存空目录，
 	// 所以空目录不可能是“只签出 lock”的仓库造成的），照常移除 builtin 条目。
@@ -234,24 +241,28 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 			if !nameRe.MatchString(name) {
 				continue
 			}
-			seen[name] = true
-			dir := a.dest(name)
-			if !isFile(filepath.Join(dir, "SKILL.md")) {
-				// 目录还在但缺 SKILL.md：保留 lock 条目，等用户补齐。
-				continue
-			}
 			i, ok := a.lock.find(name)
 			if ok && !a.lock.Skills[i].builtin() {
 				// vendor / registry 的目录由各自逻辑维护，update 不校验也不改。
+				seen[name] = true
+				continue
+			}
+			dir := a.dest(name)
+			if !isFile(filepath.Join(dir, "SKILL.md")) {
+				// 空目录 / 还没写 SKILL.md：既可能是草稿，也可能是删剩的壳。
+				// 不登记；若之前登记过，下面会按“已删除”移除。
+				skipped = append(skipped, name)
 				continue
 			}
 			if verr := validateSkillDir(dir, name); verr != nil {
-				return 0, 0, 0, fmt.Errorf("%s: %w", name, verr)
+				skipped = append(skipped, name)
+				continue
 			}
 			state, herr := hashTree(dir)
 			if herr != nil {
-				return 0, 0, 0, fmt.Errorf("%s: 计算目录哈希失败: %w", name, herr)
+				return 0, 0, 0, skipped, fmt.Errorf("%s: 计算目录哈希失败: %w", name, herr)
 			}
+			seen[name] = true
 			if !ok {
 				a.lock.Skills = append(a.lock.Skills, Entry{
 					Name:     name,
@@ -282,7 +293,7 @@ func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
 		kept = append(kept, e)
 	}
 	a.lock.Skills = kept
-	return added, updated, removed, nil
+	return added, updated, removed, skipped, nil
 }
 
 func (a *app) updateRegistry(e *Entry, to string, dry, quiet bool) (bool, error) {
