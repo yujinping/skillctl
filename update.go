@@ -1,97 +1,298 @@
 package main
 
 import (
+	"bufio"
+	"errors"
 	"flag"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
+var errUpdateCancelled = errors.New("已取消")
+
+// cmdUpdate 刷新 skills.lock.json：重建 builtin 条目、更新 registry pin、更新 vendor 仓库副本。
+// 它不碰安装目录；部署由 sync 负责。
 func cmdUpdate(args []string) int {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	root, _ := commonFlags(fs)
-	merge := fs.Bool("merge", false, "本地有改动时做三方合并")
+	root, jsonOut := commonFlags(fs)
+	merge := fs.Bool("merge", false, "vendor 本地有改动时做三方合并")
 	dry := fs.Bool("dry-run", false, "只显示计划，不改文件")
-	to := fs.String("to", "", "更新到指定 ref / tag / commit")
+	to := fs.String("to", "", "本次更新到指定 ref / tag / commit")
+	migrate := fs.Bool("migrate", false, "把 vendor 条目转成 registry，并删除仓库副本（需确认）")
+	yes := fs.Bool("yes", false, "迁移时跳过确认")
+	check := fs.Bool("check", false, "只检查 lock 是否需要更新；有变化退出 1（不写文件）")
 	if !parseOrFail(fs, args) {
 		return 2
 	}
+
 	a, err := newApp(*root)
 	if err != nil {
 		return fail(err)
 	}
 	defer a.close()
-	if err := a.requireRepo(); err != nil {
-		return fail(err)
+
+	noWrite := *dry || *check
+	changed := false
+	failed := false
+	quiet := *jsonOut
+
+	// 只在“更新全部”时重建 builtin；指定技能时不动其他条目。
+	var added, updatedBuiltin, removed int
+	if fs.NArg() == 0 {
+		var berr error
+		added, updatedBuiltin, removed, berr = a.rebuildBuiltin()
+		if berr != nil {
+			return fail(berr)
+		}
+		if added+updatedBuiltin+removed > 0 {
+			changed = true
+			if !*jsonOut {
+				fmt.Printf("builtin: +%d ~%d -%d\n", added, updatedBuiltin, removed)
+			}
+		}
 	}
 
 	idxs, unknown := a.selectEntries(fs.Args())
 	if len(idxs) == 0 && len(unknown) == 0 {
-		fmt.Println("lock 中没有登记任何技能（用 skillctl add 添加）")
+		fmt.Println("lock 中没有登记任何技能")
 		return 0
 	}
 
-	changed := false
-	failed := false
-	for _, i := range idxs {
-		ok, ch := a.updateOne(i, *merge, *dry, *to, false)
-		if !ok {
-			failed = true
+	migrated := 0
+	if *migrate {
+		n, merr := a.migrateVendors(idxs, noWrite, *yes, quiet)
+		if merr != nil {
+			if errors.Is(merr, errUpdateCancelled) {
+				fmt.Println("已取消")
+				return 0
+			}
+			return fail(merr)
 		}
-		if ch {
+		migrated = n
+		if n > 0 {
 			changed = true
 		}
 	}
-	for _, n := range unknown {
-		fmt.Fprintf(os.Stderr, "%s: 未在 lock 中\n", n)
+
+	for _, i := range idxs {
+		e := &a.lock.Skills[i]
+		switch {
+		case e.builtin():
+			continue
+		case e.remote():
+			ch, uerr := a.updateRegistry(e, *to, noWrite, quiet)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, uerr)
+				failed = true
+				continue
+			}
+			if ch {
+				changed = true
+			}
+		default:
+			ch, uerr := a.updateVendor(e, *merge, *to, noWrite, quiet)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, uerr)
+				failed = true
+				continue
+			}
+			if ch {
+				changed = true
+			}
+		}
 	}
-	if changed && !*dry {
+
+	if changed && !noWrite {
 		if err := a.saveLock(); err != nil {
 			return fail(err)
 		}
 	}
-	if failed || len(unknown) > 0 {
+
+	if *jsonOut {
+		printJSON(struct {
+			Root     string `json:"root"`
+			Changed  bool   `json:"changed"`
+			BuiltinA int    `json:"builtin_added,omitempty"`
+			BuiltinU int    `json:"builtin_updated,omitempty"`
+			BuiltinD int    `json:"builtin_removed,omitempty"`
+			Migrated int    `json:"migrated,omitempty"`
+			Check    bool   `json:"check,omitempty"`
+			DryRun   bool   `json:"dry_run,omitempty"`
+		}{a.root, changed, added, updatedBuiltin, removed, migrated, *check, *dry})
+	} else if *check {
+		if changed {
+			fmt.Println("lock 需要更新（退出 1）")
+		} else {
+			fmt.Println("lock 已是最新")
+		}
+	} else if *dry {
+		if changed {
+			fmt.Println("以上为计划，未写文件")
+		} else {
+			fmt.Println("没有需要更新的内容")
+		}
+	} else if !failed {
+		if changed {
+			fmt.Println("lock 已更新；用 git 提交，再运行 skills sync 部署")
+		} else {
+			fmt.Println("lock 没有变化")
+		}
+	}
+
+	if failed {
+		if *check {
+			return 2
+		}
+		return 1
+	}
+	if *check && changed {
+		return 1
+	}
+	if len(unknown) > 0 {
+		for _, n := range unknown {
+			fmt.Fprintf(os.Stderr, "%s: 未在 lock 中\n", n)
+		}
 		return 1
 	}
 	return 0
 }
 
-func (a *app) updateOne(i int, merge, dry bool, to string, quiet bool) (ok bool, changed bool) {
-	e := &a.lock.Skills[i]
-	oldLabel := label(e.Commit, e.Tag)
-	info := func(format string, args ...any) {
-		if !quiet {
-			fmt.Printf(format+"\n", args...)
-		}
+// rebuildBuiltin 扫描仓库里的 skills/，把自建技能登记/刷新/移除到 lock。
+// vendor 目录（已有 vendor 条目）不动；registry 条目不处理。
+func (a *app) rebuildBuiltin() (added, updated, removed int, err error) {
+	dirs := map[string]bool{}
+	skillsRoot := filepath.Join(a.root, "skills")
+	entries, rerr := os.ReadDir(skillsRoot)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return 0, 0, 0, fmt.Errorf("读取 skills/ 失败: %w", rerr)
 	}
-	warnf := func(format string, args ...any) {
-		if !quiet {
-			fmt.Fprintf(os.Stderr, format+"\n", args...)
+	if rerr == nil {
+		for _, de := range entries {
+			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+				continue
+			}
+			name := de.Name()
+			if !nameRe.MatchString(name) {
+				continue
+			}
+			dir := a.dest(name)
+			if !isFile(filepath.Join(dir, "SKILL.md")) {
+				continue
+			}
+			i, ok := a.lock.find(name)
+			if ok && !a.lock.Skills[i].builtin() {
+				// vendor / registry 的目录由各自逻辑维护，update 不校验也不改。
+				dirs[name] = true
+				continue
+			}
+			if verr := validateSkillDir(dir, name); verr != nil {
+				return 0, 0, 0, fmt.Errorf("%s: %w", name, verr)
+			}
+			state, herr := hashTree(dir)
+			if herr != nil {
+				return 0, 0, 0, fmt.Errorf("%s: 计算目录哈希失败: %w", name, herr)
+			}
+			dirs[name] = true
+			if !ok {
+				a.lock.Skills = append(a.lock.Skills, Entry{
+					Name:     name,
+					Source:   "builtin",
+					Path:     "skills/" + name,
+					TreeHash: state.Hash,
+					SyncedAt: nowUTC(),
+				})
+				added++
+				continue
+			}
+			e := &a.lock.Skills[i]
+			if e.Path != "skills/"+name || e.TreeHash != state.Hash {
+				e.Path = "skills/" + name
+				e.TreeHash = state.Hash
+				e.SyncedAt = nowUTC()
+				updated++
+			}
 		}
 	}
 
+	kept := a.lock.Skills[:0]
+	for _, e := range a.lock.Skills {
+		if e.builtin() && !dirs[e.Name] {
+			removed++
+			continue
+		}
+		kept = append(kept, e)
+	}
+	a.lock.Skills = kept
+	return added, updated, removed, nil
+}
+
+func (a *app) updateRegistry(e *Entry, to string, dry, quiet bool) (bool, error) {
+	oldLabel := label(e.Commit, e.Tag)
 	ref := e.Ref
 	if to != "" {
 		ref = to
 	}
 	sha, _, err := a.git.lsRemote(e.Repo, ref)
 	if err != nil {
-		warnf("%s: %v", e.Name, err)
-		return false, false
+		return false, err
 	}
-
 	if sha == e.Commit {
-		if a.pinnedDirty(*e) {
-			info("%s: 已是最新 %s（本地有改动，保留）", e.Name, oldLabel)
-		} else {
-			info("%s: 已是最新 %s", e.Name, oldLabel)
-		}
-		return true, false
+		return false, nil
 	}
+	tag := ""
+	if tags, terr := a.git.tags(e.Repo); terr == nil {
+		tag = pickTag(tags[sha])
+	}
+	tmp, err := a.tempDir()
+	if err != nil {
+		return false, err
+	}
+	if err := a.git.archive(e.Repo, sha, e.Path, tmp); err != nil {
+		return false, err
+	}
+	state, err := hashTree(tmp)
+	if err != nil {
+		return false, err
+	}
+	if dry {
+		if !quiet {
+			fmt.Printf("%s: registry %s -> %s（sync 时安装）\n", e.Name, oldLabel, label(sha, tag))
+		}
+		return true, nil
+	}
+	e.Commit = sha
+	e.Tag = tag
+	e.TreeHash = state.Hash
+	e.SyncedAt = nowUTC()
+	if !quiet {
+		fmt.Printf("%s: registry %s -> %s（%d 文件；sync 时安装）\n", e.Name, oldLabel, label(sha, tag), state.Files)
+	}
+	return true, nil
+}
 
+func (a *app) updateVendor(e *Entry, merge bool, to string, dry, quiet bool) (bool, error) {
+	dest := a.dest(e.Name)
+	if !isDir(dest) {
+		return false, fmt.Errorf("目录缺失: %s（从 git 恢复，或用 update --migrate 转 registry）", dest)
+	}
+	oldLabel := label(e.Commit, e.Tag)
+	ref := e.Ref
+	if to != "" {
+		ref = to
+	}
+	sha, _, err := a.git.lsRemote(e.Repo, ref)
+	if err != nil {
+		return false, err
+	}
+	if sha == e.Commit {
+		if a.pinnedDirty(*e) && !quiet {
+			fmt.Printf("%s: 已是最新 %s（本地有改动）\n", e.Name, oldLabel)
+		}
+		return false, nil
+	}
 	tag := ""
 	if tags, terr := a.git.tags(e.Repo); terr == nil {
 		tag = pickTag(tags[sha])
@@ -102,118 +303,128 @@ func (a *app) updateOne(i int, merge, dry bool, to string, quiet bool) (ok bool,
 		if dirty {
 			suffix = "（本地有改动，需 --merge）"
 		}
-		info("%s: 将更新 %s -> %s%s", e.Name, oldLabel, label(sha, tag), suffix)
-		return true, false
+		if !quiet {
+			fmt.Printf("%s: vendor 将更新 %s -> %s%s\n", e.Name, oldLabel, label(sha, tag), suffix)
+		}
+		return true, nil
 	}
 	if dirty && !merge {
-		warnf("%s: 跳过，本地有改动（加 --merge 做三方合并）", e.Name)
-		return false, false
+		return false, fmt.Errorf("本地有改动，跳过（加 --merge 做三方合并）")
 	}
 
-	dest := a.dest(e.Name)
 	theirs, err := a.tempDir()
 	if err != nil {
-		return false, false
+		return false, err
 	}
 	if err := a.git.archive(e.Repo, sha, e.Path, theirs); err != nil {
-		warnf("%s: %v", e.Name, err)
-		return false, false
+		return false, err
 	}
-	srcState, err := hashTree(theirs)
+	state, err := hashTree(theirs)
 	if err != nil {
-		warnf("%s: 计算上游目录哈希失败: %v", e.Name, err)
-		return false, false
+		return false, err
 	}
-
 	if !dirty {
-		a.preserveLocalOnly(e.Name, theirs)
+		a.preserveLocalOnly(*e, theirs)
 		if err := replaceDir(dest, theirs); err != nil {
-			warnf("%s: 替换目录失败: %v", e.Name, err)
-			return false, false
+			return false, err
 		}
 	} else {
 		base, err := a.tempDir()
 		if err != nil {
-			return false, false
+			return false, err
 		}
 		if err := a.git.archive(e.Repo, e.Commit, e.Path, base); err != nil {
-			warnf("%s: 导出 pinned 版本失败: %v", e.Name, err)
-			return false, false
+			return false, err
 		}
 		ours, err := a.tempDir()
 		if err != nil {
-			return false, false
+			return false, err
 		}
 		if err := copyTree(dest, ours); err != nil {
-			warnf("%s: 读取本地目录失败: %v", e.Name, err)
-			return false, false
+			return false, err
 		}
 		merged, err := a.tempDir()
 		if err != nil {
-			return false, false
+			return false, err
 		}
 		conflicts, err := merge3(base, ours, theirs, merged)
 		if err != nil {
-			warnf("%s: 三方合并失败: %v", e.Name, err)
-			return false, false
+			return false, err
 		}
 		if err := replaceDir(dest, merged); err != nil {
-			warnf("%s: 写回合并结果失败: %v", e.Name, err)
-			return false, false
+			return false, err
 		}
 		if len(conflicts) > 0 {
-			warnf("%s: 合并冲突 %d 个文件，已写入冲突标记，lock 未更新：", e.Name, len(conflicts))
-			for _, f := range conflicts {
-				warnf("  - %s", f)
-			}
-			return false, false
+			return false, fmt.Errorf("合并冲突 %d 个文件，已写入冲突标记，lock 未更新: %s", len(conflicts), strings.Join(conflicts, ", "))
 		}
 	}
-
 	e.Commit = sha
 	e.Tag = tag
-	e.TreeHash = srcState.Hash
+	e.TreeHash = state.Hash
 	e.VendoredAt = nowUTC()
-	info("%s: 已更新 %s -> %s（%d 文件）", e.Name, oldLabel, label(sha, tag), srcState.Files)
-	return true, true
+	if !quiet {
+		fmt.Printf("%s: vendor %s -> %s（%d 文件；sync 时安装）\n", e.Name, oldLabel, label(sha, tag), state.Files)
+	}
+	return true, nil
 }
 
-// preserveLocalOnly 把旧目录里不在新版本中的本地文件带进新版本，
-// 避免 update/replaceDir 时把未纳入 git 的内容一起删掉。
-func (a *app) preserveLocalOnly(name, stage string) {
-	dest := a.dest(name)
-	if !isDir(dest) {
-		return
+// migrateVendors 把 vendor 条目改为 registry，并删除仓库副本；安装目录由 sync 重建。
+func (a *app) migrateVendors(idxs []int, dry, yes, quiet bool) (int, error) {
+	var targets []int
+	for _, i := range idxs {
+		if a.lock.Skills[i].vendor() {
+			targets = append(targets, i)
+		}
 	}
-	theirs, err := treeFileSet(stage)
-	if err != nil {
-		return
+	if len(targets) == 0 {
+		return 0, nil
 	}
-	_ = filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
+	if dry {
+		for _, i := range targets {
+			e := a.lock.Skills[i]
+			if !quiet {
+				fmt.Printf("%s: 将转 registry，删除 skills/%s\n", e.Name, e.Name)
+			}
 		}
-		rel, relErr := filepath.Rel(dest, p)
-		if relErr != nil {
-			return nil
+		return len(targets), nil
+	}
+	if !yes {
+		ok, cerr := confirm(fmt.Sprintf("将把 %d 个 vendor 技能改为 registry，并删除仓库副本；继续？", len(targets)))
+		if cerr != nil {
+			return 0, cerr
 		}
-		relSlash := filepath.ToSlash(rel)
-		if theirs[relSlash] || ignoredName(d.Name()) {
-			return nil
+		if !ok {
+			return 0, errUpdateCancelled
 		}
-		fi, statErr := os.Stat(p)
-		if statErr != nil {
-			return nil
+	}
+	for _, i := range targets {
+		e := &a.lock.Skills[i]
+		if isDir(a.dest(e.Name)) {
+			if err := os.RemoveAll(a.dest(e.Name)); err != nil {
+				return 0, fmt.Errorf("%s: 删除仓库副本失败: %w", e.Name, err)
+			}
 		}
-		dst := filepath.Join(stage, filepath.FromSlash(relSlash))
-		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil {
-			return nil
+		e.Source = "registry"
+		e.VendoredAt = ""
+		e.SyncedAt = nowUTC()
+		if !quiet {
+			fmt.Printf("%s: 已转 registry（仓库副本已删除）\n", e.Name)
 		}
-		if cpErr := copyFile(p, dst, fi.Mode()); cpErr != nil {
-			fmt.Fprintf(os.Stderr, "%s: 保留本地文件 %s 失败: %v\n", name, relSlash, cpErr)
-		}
-		return nil
-	})
+	}
+	return len(targets), nil
+}
+
+func confirm(prompt string) (bool, error) {
+	fmt.Fprintf(os.Stderr, "%s [y/N] ", prompt)
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return false, fmt.Errorf("未获得确认（非交互环境请加 --yes）")
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes", "是", "好":
+		return true, nil
+	}
+	return false, nil
 }
 
 // merge3 在临时 git 仓库里做 base/ours/theirs 三方合并。
@@ -274,8 +485,8 @@ func merge3(baseDir, oursDir, theirsDir, workDir string) ([]string, error) {
 
 func gitIdentityArgs() []string {
 	return []string{
-		"-c", "user.name=skillctl",
-		"-c", "user.email=skillctl@local",
+		"-c", "user.name=skills",
+		"-c", "user.email=skills@local",
 		"-c", "commit.gpgsign=false",
 	}
 }

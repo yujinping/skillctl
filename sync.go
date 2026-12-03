@@ -4,527 +4,322 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"sort"
-	"strconv"
-	"strings"
 )
 
-type syncResult struct {
+type syncItem struct {
 	Name   string `json:"name"`
-	Action string `json:"action"` // fetched|unchanged|dirty|failed|linked|relinked|unlinked|skipped|conflict
+	Source string `json:"source"` // registry | builtin | vendor
+	Action string `json:"action"` // installed | skipped | error
 	Detail string `json:"detail,omitempty"`
 }
 
-type dwsRun struct {
-	Bin     string   `json:"bin"`
-	Version string   `json:"version,omitempty"`
-	Args    []string `json:"args"`
-	Done    bool     `json:"done"`
-}
-
-// cmdSync 把仓库里的技能一次性落成可用安装：补齐文件、建安装软链、调 dws 装官方技能。
+// cmdSync 把 lock 部署到安装目录：强制覆盖，managed 技能若是软链则换成真实目录。
+// 作者模式读本地仓库 lock；消费模式用 --from / 用户配置的 remote.repo 读远端 lock。
 func cmdSync(args []string) int {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	root, jsonOut := commonFlags(fs)
-	cfgPath := fs.String("config", "", "配置文件（默认 <root>/"+configRelPath+"）")
+	from := fs.String("from", "", "远端技能仓库 URL（省略时用本地仓库或用户配置的 remote.repo）")
+	ref := fs.String("ref", "", "远端 ref（默认配置值或 main）")
+	dir := fs.String("dir", "", "安装目录（默认配置 [install].dir）")
+	cfgPath := fs.String("config", "", "配置文件（默认仓库 config 或 ~/.config/skills/config.toml）")
 	dry := fs.Bool("dry-run", false, "只显示计划，不改文件")
-	force := fs.Bool("force", false, "把整目录软链迁移为真实目录，以便交给 dws 管理")
-	noDWS := fs.Bool("no-dws", false, "跳过 dws 官方技能安装")
-	noLink := fs.Bool("no-link", false, "只补齐技能文件，不建安装软链")
-	commitFlag := fs.Bool("commit", false, "把 skills/ 下的本地变更提交（需确认）")
-	pushFlag := fs.Bool("push", false, "提交后推送到上游（需同时 --commit）")
-	noUpdate := fs.Bool("no-update", false, "不检查上游更新")
-	mergeUpd := fs.Bool("merge", false, "上游更新遇到本地改动时做三方合并")
-	yesFlag := fs.Bool("yes", false, "跳过提交确认")
 	if !parseOrFail(fs, args) {
 		return 2
 	}
-	if *pushFlag && !*commitFlag {
-		return fail(fmt.Errorf("--push 需要同时加 --commit"))
-	}
-	if *commitFlag && *dry {
-		return fail(fmt.Errorf("--commit 不能与 --dry-run 同用"))
-	}
-	a, err := newApp(*root)
-	if err != nil {
-		return fail(err)
-	}
-	defer a.close()
 
-	cfg, cfgUsed, err := loadConfig(a.root, *cfgPath)
-	if err != nil {
-		return fail(err)
+	start := *root
+	if start == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fail(err)
+		}
+		start = wd
 	}
-	installDir := cfg.installDir()
-
-	var results []syncResult
-	failed := false
-	fetched := 0
-	linked, relinked, unchanged, conflicts := 0, 0, 0, 0
-
-	// 0. 先校验 dws，避免迁移完安装目录才发现版本不够。
-	var dr *dwsRun
-	if *noDWS {
-		// 显式关掉 dws 时，仓库里的副本全部按 git 技能链接，不留给 dws 的空位。
-		cfg.DWS.Enabled = false
+	_, rootErr := findRoot(start)
+	if *root != "" && rootErr != nil {
+		return fail(rootErr)
 	}
-	if cfg.DWS.Enabled && !*noLink {
-		dr, err = preflightDWS(cfg)
+	remoteMode := *from != ""
+
+	var a *app
+	var cfg config
+	var cfgUsed string
+	var err error
+	if !remoteMode && rootErr == nil {
+		a, err = newApp(*root)
+		if err != nil {
+			return fail(err)
+		}
+		defer a.close()
+		cfg, cfgUsed, err = loadConfig(a.root, *cfgPath)
+		if err != nil {
+			return fail(err)
+		}
+	} else {
+		remoteMode = true
+		cfg, cfgUsed, err = loadUserConfig(*cfgPath)
 		if err != nil {
 			return fail(err)
 		}
 	}
 
-	// 0.5 已被本地删除（git 里是 D）的技能视为主动下线：移出 lock，不按 lock 复活。
-	deleted := map[string]bool{}
-	if p, perr := collectGitPlan(a.root); perr == nil {
-		for _, it := range p.Deleted {
-			deleted[it.Name] = true
-		}
+	repo := *from
+	if remoteMode && repo == "" {
+		repo = cfg.remoteRepo()
 	}
-	unpinned := false
-
-	// 0.6 默认把 lock 里的技能更新到上游最新（--no-update 跳过）；
-	// 未纳入 git 的本地文件会保留，本地有改动的技能则跳过等 --merge。
-	updated, skippedUpd := 0, 0
-	if !*noUpdate {
-		changedLock := false
-		for i := range a.lock.Skills {
-			ok, ch := a.updateOne(i, *mergeUpd, *dry, "", *jsonOut)
-			if ch {
-				updated++
-				changedLock = true
-			} else if !ok {
-				skippedUpd++
-			}
-		}
-		if changedLock && !*dry {
-			if err := a.saveLock(); err != nil {
-				return fail(err)
-			}
-		}
+	repo = expandHome(repo)
+	refVal := *ref
+	if remoteMode && refVal == "" {
+		refVal = cfg.remoteRef()
+	}
+	if remoteMode && repo == "" {
+		return fail(fmt.Errorf("未配置远端技能仓库：写 %s 的 [remote] repo，或加 --from URL", cfgUsed))
 	}
 
-	// 1. 按 lock 补齐缺失的技能文件；不改已有工作区。
-	for i := range a.lock.Skills {
-		e := a.lock.Skills[i]
-		dest := a.dest(e.Name)
-		if isDir(dest) {
-			if a.pinnedDirty(e) {
-				results = append(results, syncResult{e.Name, "dirty", "本地有改动，保留"})
-			} else {
-				results = append(results, syncResult{Name: e.Name, Action: "unchanged"})
-			}
-			continue
-		}
-		if deleted[e.Name] {
-			if !*dry {
-				a.unpin(e.Name)
-				unpinned = true
-			}
-			results = append(results, syncResult{e.Name, "unpinned", "本地已删除，从 lock 移除"})
-			continue
-		}
-		if *dry {
-			results = append(results, syncResult{e.Name, "fetched", "将按 " + label(e.Commit, e.Tag) + " 拉取"})
-			fetched++
-			continue
-		}
-		if err := a.materialize(e); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-			results = append(results, syncResult{e.Name, "failed", err.Error()})
-			failed = true
-			continue
-		}
-		results = append(results, syncResult{e.Name, "fetched", label(e.Commit, e.Tag)})
-		fetched++
+	installDir := *dir
+	if installDir == "" {
+		installDir = cfg.installDir()
 	}
+	installDir = expandHome(installDir)
 
-	if unpinned && !*dry {
-		if err := a.saveLock(); err != nil {
+	var g *gitRunner
+	if a != nil {
+		g = a.git
+	} else {
+		g, err = newGitRunner()
+		if err != nil {
 			return fail(err)
 		}
 	}
 
-	// 2-5. 安装目录、dws、软链；--no-link 时只补齐文件，完全不碰安装目录。
-	if !*noLink {
-		linkable, migrating, code := prepareInstallDir(installDir, a.root, cfg, *dry, *force, *jsonOut)
-		if code != 0 {
-			return code
+	temps := []string{}
+	defer func() {
+		for _, d := range temps {
+			_ = os.RemoveAll(d)
 		}
-
-		// dws 管理的技能若还是指向仓库的软链，先摘掉，避免 dws 写穿到 git 工作区。
-		if dr != nil && !*dry {
-			for _, n := range cfg.DWS.Skills {
-				link := filepath.Join(installDir, n)
-				fi, lerr := os.Lstat(link)
-				if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
-					continue
-				}
-				if err := os.Remove(link); err != nil {
-					return fail(err)
-				}
-				results = append(results, syncResult{n, "unlinked", "交给 dws 管理"})
-			}
+	}()
+	newTemp := func() (string, error) {
+		d, terr := os.MkdirTemp("", "skills-")
+		if terr != nil {
+			return "", terr
 		}
-
-		// dws 先装官方技能：版本或技能名不对时尽早失败，不白建几十条链接。
-		if dr != nil {
-			if *dry {
-				if !*jsonOut {
-					fmt.Printf("dws: 将执行 %s %s\n", dr.Bin, strings.Join(dr.Args, " "))
-				}
-			} else if err := runSetup(dr, *jsonOut); err != nil {
-				return fail(err)
-			}
-		}
-
-		// 逐技能软链，跳过交给 dws 的技能。
-		if linkable {
-			names, err := a.linkNames(cfg)
-			if err != nil {
-				return fail(err)
-			}
-			for _, n := range names {
-				dest := a.dest(n)
-				if !isDir(dest) {
-					continue
-				}
-				link := filepath.Join(installDir, n)
-				// 迁移场景的 dry-run 里，安装目录还是整目录软链，
-				// 逐一探测会误判为目标仓库里的真实目录，这里按“迁移后为空目录”处理。
-				action, detail, err := ensureLink(link, dest, *dry, *dry && migrating)
-				if err != nil {
-					results = append(results, syncResult{n, "conflict", err.Error()})
-					conflicts++
-					failed = true
-					continue
-				}
-				switch action {
-				case "linked":
-					linked++
-				case "relinked":
-					relinked++
-				case "unchanged":
-					unchanged++
-					continue
-				}
-				results = append(results, syncResult{n, action, detail})
-			}
-		}
+		temps = append(temps, d)
+		return d, nil
 	}
 
-	var commitSHA string
-	var pushed bool
-	if *commitFlag && *jsonOut {
-		var cerr error
-		_, commitSHA, pushed, cerr = commitSkills(a, *pushFlag, *yesFlag, true)
+	var plan []Entry
+	var remoteCommit string
+	if remoteMode {
+		sha, _, lerr := g.lsRemote(repo, refVal)
+		if lerr != nil {
+			return fail(lerr)
+		}
+		remoteCommit = sha
+		b, serr := g.show(repo, sha, lockFileName)
+		if serr != nil {
+			return fail(serr)
+		}
+		lock, perr := parseLock(b, repo+"@"+refVal+":"+lockFileName)
+		if perr != nil {
+			return fail(perr)
+		}
+		plan = lock.Skills
+	} else {
+		plan = a.lock.Skills
+	}
+
+	results := make([]syncItem, 0, len(plan))
+	failed := false
+
+	if !*dry {
+		converted, cerr := ensureRealInstallDir(installDir)
 		if cerr != nil {
 			return fail(cerr)
 		}
+		if converted && !*jsonOut {
+			fmt.Printf("安装目录: %s 已替换为真实目录\n", installDir)
+		}
+	} else if fi, lerr := os.Lstat(installDir); lerr == nil && fi.Mode()&os.ModeSymlink != 0 && !*jsonOut {
+		fmt.Printf("安装目录: %s 是软链，将删除软链并写真实目录\n", installDir)
+	}
+
+	for _, e := range plan {
+		item := syncItem{Name: e.Name, Source: sourceOf(e), Action: "installed"}
+		target := filepath.Join(installDir, e.Name)
+		if *dry {
+			item.Action = "planned"
+			item.Detail = "将覆盖 " + target
+			if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				item.Detail = "将删除软链并写入真实目录: " + target
+			}
+			results = append(results, item)
+			continue
+		}
+
+		var src string
+		switch {
+		case e.remote():
+			tmp, terr := newTemp()
+			if terr != nil {
+				return fail(terr)
+			}
+			if err := g.archive(e.Repo, e.Commit, e.Path, tmp); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+				item.Action = "error"
+				item.Detail = err.Error()
+				failed = true
+				results = append(results, item)
+				continue
+			}
+			if err := verifyTree(tmp, e); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+				item.Action = "error"
+				item.Detail = err.Error()
+				failed = true
+				results = append(results, item)
+				continue
+			}
+			src = tmp
+		case remoteMode:
+			tmp, terr := newTemp()
+			if terr != nil {
+				return fail(terr)
+			}
+			if err := g.archive(repo, remoteCommit, e.Path, tmp); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+				item.Action = "error"
+				item.Detail = err.Error()
+				failed = true
+				results = append(results, item)
+				continue
+			}
+			if e.builtin() {
+				if err := verifyTree(tmp, e); err != nil {
+					fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+					item.Action = "error"
+					item.Detail = err.Error()
+					failed = true
+					results = append(results, item)
+					continue
+				}
+			}
+			src = tmp
+		default:
+			src = a.dest(e.Name)
+			if !isDir(src) {
+				err := fmt.Errorf("源目录不存在: %s（先运行 skills update 修复 builtin，或检查 vendor 目录）", src)
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+				item.Action = "error"
+				item.Detail = err.Error()
+				failed = true
+				results = append(results, item)
+				continue
+			}
+			if e.builtin() {
+				if err := verifyTree(src, e); err != nil {
+					fmt.Fprintf(os.Stderr, "%s: %v（先运行 skills update）\n", e.Name, err)
+					item.Action = "error"
+					item.Detail = err.Error()
+					failed = true
+					results = append(results, item)
+					continue
+				}
+			}
+		}
+
+		if err := replaceDir(target, src); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+			item.Action = "error"
+			item.Detail = err.Error()
+			failed = true
+			results = append(results, item)
+			continue
+		}
+		results = append(results, item)
 	}
 
 	if *jsonOut {
 		printJSON(struct {
-			Root       string       `json:"root"`
-			Config     string       `json:"config"`
-			InstallDir string       `json:"install_dir"`
-			Updated    int          `json:"updated,omitempty"`
-			Fetched    int          `json:"fetched"`
-			Linked     int          `json:"linked"`
-			Relinked   int          `json:"relinked"`
-			Unchanged  int          `json:"unchanged"`
-			Conflicts  int          `json:"conflicts"`
-			Skills     []syncResult `json:"skills"`
-			DWS        *dwsRun      `json:"dws,omitempty"`
-			Commit     string       `json:"commit,omitempty"`
-			Pushed     bool         `json:"pushed,omitempty"`
-		}{a.root, cfgUsed, installDir, updated, fetched, linked, relinked, unchanged, conflicts, results, dr, commitSHA, pushed})
+			Mode       string     `json:"mode"` // local | remote
+			Repo       string     `json:"repo,omitempty"`
+			Ref        string     `json:"ref,omitempty"`
+			Commit     string     `json:"commit,omitempty"`
+			InstallDir string     `json:"install_dir"`
+			DryRun     bool       `json:"dry_run,omitempty"`
+			Skills     []syncItem `json:"skills"`
+		}{syncMode(remoteMode), repo, refVal, remoteCommit, installDir, *dry, results})
 	} else {
 		for _, r := range results {
 			switch r.Action {
-			case "unchanged":
-				continue
-			case "dirty":
-				fmt.Printf("%s: 本地有改动，保留\n", r.Name)
-			case "conflict":
-				fmt.Printf("%s: 安装位置冲突：%s\n", r.Name, r.Detail)
+			case "planned":
+				fmt.Printf("%s: 将安装（%s）%s\n", r.Name, r.Source, r.Detail)
+			case "error":
+				fmt.Printf("%s: 失败 %s\n", r.Name, r.Detail)
 			default:
-				fmt.Printf("%s: %s %s\n", r.Name, r.Action, r.Detail)
+				fmt.Printf("%s: 已安装（%s）\n", r.Name, r.Source)
 			}
 		}
-		if !*noUpdate {
-			fmt.Printf("上游更新: %d 个技能", updated)
-			if skippedUpd > 0 {
-				fmt.Printf("（%d 个本地有改动，跳过，可加 --merge）", skippedUpd)
-			}
-			fmt.Println()
-		}
-		fmt.Printf("\n文件: %d 个按 lock 拉取；安装链接: %d 新建, %d 修复, %d 已存在, %d 冲突\n",
-			fetched, linked, relinked, unchanged, conflicts)
-		if dr != nil {
-			if dr.Done {
-				fmt.Printf("dws: %s 已执行 skill setup\n", dr.Version)
-			}
-		}
-		if *commitFlag {
-			p, sha, did, cerr := commitSkills(a, *pushFlag, *yesFlag, false)
-			if cerr != nil {
-				return fail(cerr)
-			}
-			switch {
-			case sha == "":
-				fmt.Println("未提交")
-			case did:
-				fmt.Printf("已提交并推送 %s\n", sha)
-			default:
-				fmt.Printf("已提交 %s（未推送，加 --push 推送）\n", sha)
-			}
-			if !*pushFlag && p.Ahead > 0 {
-				fmt.Printf("提示: 还有 %d 个提交未推送\n", p.Ahead)
-			}
-		} else if !*dry && !*jsonOut && interactive() {
-			if err := interactiveGit(a); err != nil {
-				fmt.Fprintf(os.Stderr, "错误: %v\n", err)
-			}
-		} else if !*dry {
-			if p, perr := collectGitPlan(a.root); perr == nil {
-				ad, del, md := p.counts()
-				switch {
-				case !p.empty() && p.Ahead > 0:
-					fmt.Printf("提示: skills/ 有本地变更（+%d -%d ~%d），另有 %d 个提交未推送；运行 skillctl commit --push\n", ad, del, md, p.Ahead)
-				case !p.empty():
-					fmt.Printf("提示: skills/ 有本地变更（+%d -%d ~%d），运行 skillctl commit --push 提交并推送\n", ad, del, md)
-				case p.Ahead > 0:
-					fmt.Printf("提示: 当前分支有 %d 个提交未推送；运行 skillctl commit --push 或 git push\n", p.Ahead)
-				}
-			}
+		if !*dry {
+			fmt.Printf("\n共 %d 个技能，安装目录 %s\n", len(results), installDir)
 		}
 	}
-
 	if failed {
 		return 1
 	}
 	return 0
 }
 
-// preflightDWS 解析 dws 路径、检查最低版本并拼好参数；不写任何文件。
-func preflightDWS(cfg config) (*dwsRun, error) {
-	bin := expandHome(cfg.DWS.Bin)
-	if strings.ContainsRune(bin, os.PathSeparator) {
-		if !isFile(bin) {
-			return nil, fmt.Errorf("dws 不存在: %s", bin)
-		}
-	} else if p, lerr := exec.LookPath(bin); lerr == nil {
-		bin = p
-	} else {
-		return nil, fmt.Errorf("PATH 中找不到 dws: %s", cfg.DWS.Bin)
+func syncMode(remote bool) string {
+	if remote {
+		return "remote"
 	}
-
-	ver, err := dwsVersion(bin)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.DWS.MinVersion != "" && versionLess(ver, cfg.DWS.MinVersion) {
-		return nil, fmt.Errorf("dws %s 低于配置要求的 %s，请先运行 dws upgrade（或临时加 --no-dws）", ver, cfg.DWS.MinVersion)
-	}
-
-	argv := []string{"skill", "setup", "--mode", cfg.DWS.Mode, "--target", cfg.DWS.Target, "--yes"}
-	for _, s := range cfg.DWS.Skills {
-		argv = append(argv, "-s", s)
-	}
-	return &dwsRun{Bin: bin, Version: ver, Args: argv}, nil
+	return "local"
 }
 
-func runSetup(dr *dwsRun, quiet bool) error {
-	cmd := exec.Command(dr.Bin, dr.Args...)
-	if quiet {
-		// JSON 模式保持 stdout 干净，dws 自身输出转到 stderr。
-		cmd.Stdout = os.Stderr
-	} else {
-		cmd.Stdout = os.Stdout
-	}
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("dws skill setup 失败（可能需要 dws upgrade）: %w", err)
-	}
-	dr.Done = true
-	return nil
-}
-
-var versionRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
-
-// dwsVersion 取 `dws version` 输出的第一个 x.y.z。
-func dwsVersion(bin string) (string, error) {
-	out, err := exec.Command(bin, "version").Output()
-	if err != nil {
-		return "", fmt.Errorf("读取 dws 版本失败: %w", err)
-	}
-	m := versionRe.FindStringSubmatch(string(out))
-	if m == nil {
-		return "", fmt.Errorf("无法解析 dws 版本: %s", strings.TrimSpace(string(out)))
-	}
-	return m[0], nil
-}
-
-// versionLess 比较 a < b，三段数字。
-func versionLess(a, b string) bool {
-	as, bs := strings.Split(a, "."), strings.Split(b, ".")
-	for i := 0; i < 3; i++ {
-		var ai, bi int
-		if i < len(as) {
-			ai, _ = strconv.Atoi(as[i])
-		}
-		if i < len(bs) {
-			bi, _ = strconv.Atoi(bs[i])
-		}
-		if ai != bi {
-			return ai < bi
-		}
-	}
-	return false
-}
-
-// prepareInstallDir 确保安装根目录可用，返回是否可以逐技能建链、是否刚发生整目录迁移。
-func prepareInstallDir(dir, root string, cfg config, dry, force, quiet bool) (linkable, migrating bool, code int) {
-	info := func(format string, args ...any) {
-		if !quiet {
-			fmt.Printf(format, args...)
-		}
-	}
-	fi, err := os.Lstat(dir)
+func sourceOf(e Entry) string {
 	switch {
-	case err == nil && fi.Mode()&os.ModeSymlink != 0:
-		target, _ := filepath.EvalSymlinks(dir)
-		repoSkills, _ := filepath.EvalSymlinks(filepath.Join(root, "skills"))
-		if target != repoSkills {
-			return false, false, fail(fmt.Errorf("%s 是软链，指向 %s，不是本仓库 skills/", dir, target))
-		}
-		if !cfg.DWS.Enabled {
-			info("%s: 整目录软链，无需逐技能安装\n", dir)
-			return false, false, 0
-		}
-		if !force {
-			return false, false, fail(fmt.Errorf("%s 是整目录软链，dws 会写进 git 工作区；加 --force 迁移为真实目录", dir))
-		}
-		if dry {
-			info("%s: 将迁移为真实目录\n", dir)
-			return true, true, 0
-		}
-		if err := os.Remove(dir); err != nil {
-			return false, false, fail(err)
-		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return false, false, fail(err)
-		}
-		info("%s: 已从整目录软链迁移为真实目录\n", dir)
-		return true, true, 0
-	case err != nil && os.IsNotExist(err):
-		if dry {
-			info("%s: 将创建\n", dir)
-			return true, false, 0
-		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return false, false, fail(err)
-		}
-		return true, false, 0
-	case err != nil:
-		return false, false, fail(fmt.Errorf("检查 %s 失败: %w", dir, err))
-	case !fi.IsDir():
-		return false, false, fail(fmt.Errorf("%s 已存在且不是目录", dir))
+	case e.remote():
+		return "registry"
+	case e.builtin():
+		return "builtin"
+	default:
+		return "vendor"
 	}
-	return true, false, 0
 }
 
-// linkNames 返回需要建链的技能名：link_all 时是仓库全部技能，否则只有 lock 条目。
-func (a *app) linkNames(cfg config) ([]string, error) {
-	seen := map[string]bool{}
-	var names []string
-	add := func(n string) {
-		if seen[n] || cfg.dwsManaged(n) {
-			return
-		}
-		seen[n] = true
-		names = append(names, n)
+// ensureRealInstallDir 确保安装根是真实目录；如果是软链，删掉软链再建目录。
+func ensureRealInstallDir(dir string) (bool, error) {
+	fi, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return false, os.MkdirAll(dir, 0o755)
 	}
-	if cfg.Install.LinkAll {
-		entries, err := os.ReadDir(filepath.Join(a.root, "skills"))
-		if err != nil {
-			return nil, fmt.Errorf("读取 skills/ 失败: %w", err)
-		}
-		for _, de := range entries {
-			if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
-				continue
-			}
-			if isFile(filepath.Join(a.root, "skills", de.Name(), "SKILL.md")) {
-				add(de.Name())
-			}
-		}
-	} else {
-		for _, e := range a.lock.Skills {
-			add(e.Name)
-		}
-	}
-	sort.Strings(names)
-	return names, nil
-}
-
-// ensureLink 保证 link 是指向 target 的软链；不删除真实目录。
-// assumeAbsent 用于 dry-run 迁移：假装安装目录已清空。
-func ensureLink(link, target string, dry, assumeAbsent bool) (action, detail string, err error) {
-	if assumeAbsent {
-		return "linked", "", nil
-	}
-	if !filepath.IsAbs(target) {
-		if abs, aerr := filepath.Abs(target); aerr == nil {
-			target = abs
-		}
-	}
-	want := target
-	if resolved, rerr := filepath.EvalSymlinks(target); rerr == nil {
-		want = resolved
-	}
-	fi, lerr := os.Lstat(link)
-	if os.IsNotExist(lerr) {
-		if dry {
-			return "linked", "", nil
-		}
-		return "linked", "", os.Symlink(target, link)
-	}
-	if lerr != nil {
-		return "", "", lerr
-	}
-	if fi.Mode()&os.ModeSymlink == 0 {
-		return "", "", fmt.Errorf("%s 已存在且不是软链", link)
-	}
-	got, evalErr := filepath.EvalSymlinks(link)
-	if evalErr == nil && filepath.Clean(got) == filepath.Clean(want) {
-		return "unchanged", "", nil
-	}
-	if dry {
-		return "relinked", "", nil
-	}
-	if err := os.Remove(link); err != nil {
-		return "", "", err
-	}
-	return "relinked", "", os.Symlink(target, link)
-}
-
-// materialize 按 lock 记录的 commit 直接落盘，不查上游、不动 lock。
-func (a *app) materialize(e Entry) error {
-	if e.Commit == "" {
-		return fmt.Errorf("lock 中没有 commit，无法拉取")
-	}
-	tmp, err := a.tempDir()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := a.git.archive(e.Repo, e.Commit, e.Path, tmp); err != nil {
-		return err
+	if fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(dir); err != nil {
+			return false, err
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
-	return replaceDir(a.dest(e.Name), tmp)
+	if !fi.IsDir() {
+		return false, fmt.Errorf("%s 已存在且不是目录", dir)
+	}
+	return false, nil
+}
+
+func verifyTree(dir string, e Entry) error {
+	state, err := hashTree(dir)
+	if err != nil {
+		return fmt.Errorf("计算目录哈希失败: %w", err)
+	}
+	if state.Hash != e.TreeHash {
+		return fmt.Errorf("内容与 lock 不一致（lock %s，实际 %s）；先运行 skills update", shortSHA(e.TreeHash), shortSHA(state.Hash))
+	}
+	return nil
 }

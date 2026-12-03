@@ -17,22 +17,29 @@ import (
 
 const (
 	lockFileName = "skills.lock.json"
-	lockVersion  = 1
+	lockVersion  = 2
 )
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
-// Entry 是一个被 vendor 的技能。
+// Entry 是一个被管理的技能：vendor 在仓库里存副本，registry 从官方仓库直拉，
+// builtin 是技能仓库自己的 skills/<name>。
 type Entry struct {
 	Name       string `json:"name"`
-	Repo       string `json:"repo"`
-	Ref        string `json:"ref"`
-	Commit     string `json:"commit"`
+	Source     string `json:"source,omitempty"` // ""/"vendor" | "registry" | "builtin"
+	Repo       string `json:"repo,omitempty"`
+	Ref        string `json:"ref,omitempty"`
+	Commit     string `json:"commit,omitempty"`
 	Tag        string `json:"tag,omitempty"`
 	Path       string `json:"path"`
 	TreeHash   string `json:"tree_hash"`
 	VendoredAt string `json:"vendored_at,omitempty"`
+	SyncedAt   string `json:"synced_at,omitempty"`
 }
+
+func (e Entry) remote() bool  { return e.Source == "registry" }
+func (e Entry) builtin() bool { return e.Source == "builtin" }
+func (e Entry) vendor() bool  { return e.Source == "" || e.Source == "vendor" }
 
 // Lock 是入库的版本清单。
 type Lock struct {
@@ -48,12 +55,19 @@ func loadLock(path string) (*Lock, error) {
 		}
 		return nil, err
 	}
+	return parseLock(b, path)
+}
+
+func parseLock(b []byte, path string) (*Lock, error) {
 	var l Lock
 	if err := json.Unmarshal(b, &l); err != nil {
 		return nil, fmt.Errorf("解析 %s 失败: %w", path, err)
 	}
 	if l.Version == 0 {
 		l.Version = lockVersion
+	}
+	if l.Version > lockVersion {
+		return nil, fmt.Errorf("%s: lock 版本 %d 高于本程序支持的 %d，请升级 skills", path, l.Version, lockVersion)
 	}
 	if err := l.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -74,6 +88,23 @@ func (l *Lock) validate() error {
 			return fmt.Errorf("技能 %q 重复", e.Name)
 		}
 		seen[e.Name] = true
+		switch e.Source {
+		case "", "vendor", "registry", "builtin":
+		default:
+			return fmt.Errorf("%s: source %q 不合法（vendor / registry / builtin）", e.Name, e.Source)
+		}
+		if e.Path == "" {
+			return fmt.Errorf("%s: path 为空", e.Name)
+		}
+		if e.TreeHash == "" {
+			return fmt.Errorf("%s: tree_hash 为空", e.Name)
+		}
+		if e.builtin() {
+			if e.Repo != "" || e.Ref != "" || e.Commit != "" {
+				return fmt.Errorf("%s: builtin 条目不应带 repo/ref/commit", e.Name)
+			}
+			continue
+		}
 		if e.Repo == "" {
 			return fmt.Errorf("%s: repo 为空", e.Name)
 		}
@@ -82,9 +113,6 @@ func (l *Lock) validate() error {
 		}
 		if !isHex40(e.Commit) {
 			return fmt.Errorf("%s: commit %q 不是完整 40 位 SHA", e.Name, e.Commit)
-		}
-		if e.Path == "" {
-			return fmt.Errorf("%s: path 为空", e.Name)
 		}
 	}
 	return nil
@@ -101,6 +129,23 @@ func (l *Lock) find(name string) (int, bool) {
 		}
 	}
 	return -1, false
+}
+
+// remove 从 lock 里移除某个技能，返回是否真的移除。
+func (l *Lock) remove(name string) bool {
+	kept := l.Skills[:0]
+	removed := false
+	for _, e := range l.Skills {
+		if e.Name == name {
+			removed = true
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if removed {
+		l.Skills = kept
+	}
+	return removed
 }
 
 // save 原子写回 lock，条目按名字排序。
@@ -282,7 +327,7 @@ func replaceDir(dst, src string) error {
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
 	}
-	stage, err := os.MkdirTemp(parent, ".skillctl-new-")
+	stage, err := os.MkdirTemp(parent, ".skills-new-")
 	if err != nil {
 		return err
 	}
@@ -291,8 +336,8 @@ func replaceDir(dst, src string) error {
 		return err
 	}
 	bak := ""
-	if _, err := os.Stat(dst); err == nil {
-		bak = dst + ".skillctl-old"
+	if _, err := os.Lstat(dst); err == nil {
+		bak = dst + ".skills-old"
 		if err := os.RemoveAll(bak); err != nil {
 			os.RemoveAll(stage)
 			return err
@@ -405,7 +450,7 @@ func ignoredName(name string) bool {
 	case ".git", ".DS_Store", "node_modules", "_user_meta.json", "__pycache__":
 		return true
 	}
-	if strings.HasPrefix(name, ".skillctl-") {
+	if strings.HasPrefix(name, ".skills-") {
 		return true
 	}
 	return strings.HasSuffix(name, ".pyc")

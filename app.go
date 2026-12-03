@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -11,17 +12,15 @@ import (
 )
 
 type app struct {
-	root         string
-	rootInferred bool
-	lock         *Lock
-	lockPath     string
-	git          *gitRunner
-	temps        []string
+	root     string
+	lock     *Lock
+	lockPath string
+	git      *gitRunner
+	temps    []string
 }
 
 func newApp(rootFlag string) (*app, error) {
 	start := rootFlag
-	inferred := false
 	if start == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -31,16 +30,7 @@ func newApp(rootFlag string) (*app, error) {
 	}
 	root, err := findRoot(start)
 	if err != nil {
-		if rootFlag != "" {
-			return nil, err
-		}
-		// 不在仓库里时，从默认安装目录反推仓库根：这样任意目录都能执行 sync。
-		r, ok := installRoot()
-		if !ok {
-			return nil, err
-		}
-		root = r
-		inferred = true
+		return nil, err
 	}
 	lockPath := filepath.Join(root, lockFileName)
 	lock, err := loadLock(lockPath)
@@ -51,42 +41,7 @@ func newApp(rootFlag string) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &app{root: root, rootInferred: inferred, lock: lock, lockPath: lockPath, git: g}, nil
-}
-
-// installRoot 从默认安装目录反推仓库根。~/.agents/skills 有两种形态：
-// 整目录软链指向 <root>/skills，或真实目录里装着指向 <root>/skills/<技能> 的逐技能软链。
-func installRoot() (string, bool) {
-	dir := expandHome("~/.agents/skills")
-	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if real, err := filepath.EvalSymlinks(dir); err == nil && filepath.Base(real) == "skills" {
-			root := filepath.Dir(real)
-			if isFile(filepath.Join(root, lockFileName)) {
-				return root, true
-			}
-		}
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", false
-	}
-	for _, e := range entries {
-		if e.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		real, err := filepath.EvalSymlinks(filepath.Join(dir, e.Name()))
-		if err != nil {
-			continue
-		}
-		if filepath.Base(filepath.Dir(real)) != "skills" {
-			continue
-		}
-		root := filepath.Dir(filepath.Dir(real))
-		if isFile(filepath.Join(root, lockFileName)) {
-			return root, true
-		}
-	}
-	return "", false
+	return &app{root: root, lock: lock, lockPath: lockPath, git: g}, nil
 }
 
 func (a *app) close() {
@@ -101,7 +56,7 @@ func (a *app) dest(name string) string {
 }
 
 func (a *app) tempDir() (string, error) {
-	dir, err := os.MkdirTemp("", "skillctl-")
+	dir, err := os.MkdirTemp("", "skills-")
 	if err != nil {
 		return "", err
 	}
@@ -131,7 +86,6 @@ func (a *app) selectEntries(names []string) (idxs []int, unknown []string) {
 	return idxs, unknown
 }
 
-// isDirty 判断工作区是否偏离 lock 记录的上游树。
 // treeFileSet 返回目录下所有文件的相对路径集合（slash 分隔）。
 func treeFileSet(root string) (map[string]bool, error) {
 	set := map[string]bool{}
@@ -152,7 +106,7 @@ func treeFileSet(root string) (map[string]bool, error) {
 	return set, err
 }
 
-// pinnedDirty 判断技能目录相对 lock 记录的 pinned 树是否有改动。
+// pinnedDirty 判断 vendor 技能目录相对 lock 记录的 pinned 树是否有改动。
 // 本地多出来的文件（未纳入 git）不算改动；只有 pin 版本里也存在的文件被改/删才算。
 func (a *app) pinnedDirty(e Entry) bool {
 	dest := a.dest(e.Name)
@@ -199,20 +153,42 @@ func (a *app) pinnedDirty(e Entry) bool {
 	return part.Hash != e.TreeHash
 }
 
-func (a *app) isDirty(e Entry) bool {
-	ts, err := hashTree(a.dest(e.Name))
+// preserveLocalOnly 把旧目录里不在新版本中的本地文件带进新版本，
+// 避免 update/replaceDir 时把未纳入 git 的内容一起删掉。
+func (a *app) preserveLocalOnly(e Entry, stage string) {
+	dest := a.dest(e.Name)
+	if !isDir(dest) {
+		return
+	}
+	theirs, err := treeFileSet(stage)
 	if err != nil {
-		return false
+		return
 	}
-	return ts.Hash != e.TreeHash
-}
-
-// requireRepo 拒绝在“从安装目录反推出来的根”上做写操作，避免在任意目录误改真实仓库。
-func (a *app) requireRepo() error {
-	if a.rootInferred {
-		return fmt.Errorf("当前目录不是技能仓库（没有 %s），请 cd 到仓库目录或加 --root 指定", lockFileName)
-	}
-	return nil
+	_ = filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(dest, p)
+		if relErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if theirs[relSlash] || ignoredName(d.Name()) {
+			return nil
+		}
+		fi, statErr := os.Stat(p)
+		if statErr != nil {
+			return nil
+		}
+		dst := filepath.Join(stage, filepath.FromSlash(relSlash))
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil {
+			return nil
+		}
+		if cpErr := copyFile(p, dst, fi.Mode()); cpErr != nil {
+			fmt.Fprintf(os.Stderr, "%s: 保留本地文件 %s 失败: %v\n", e.Name, relSlash, cpErr)
+		}
+		return nil
+	})
 }
 
 func (a *app) saveLock() error {
@@ -229,7 +205,8 @@ func fail(err error) int {
 }
 
 func printJSON(v any) {
-	enc := jsonEncoder()
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
 		fmt.Fprintf(os.Stderr, "输出 JSON 失败: %v\n", err)
 	}

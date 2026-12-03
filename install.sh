@@ -1,5 +1,5 @@
 #!/bin/sh
-# 安装 skillctl 最新 Release 到 ~/.local/bin（BIN_DIR 可覆盖）。
+# 安装 skills 最新 Release 到 ~/.local/bin（BIN_DIR 可覆盖）。
 set -eu
 
 REPO="yujinping/skillctl"
@@ -31,7 +31,7 @@ tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" |
 	exit 1
 }
 
-asset="skillctl-$os-$arch"
+asset="skills-$os-$arch"
 base="https://github.com/$REPO/releases/download/$tag"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
@@ -57,10 +57,10 @@ fi
 
 mkdir -p "$BIN_DIR"
 chmod +x "$tmp"
-mv "$tmp" "$BIN_DIR/skillctl"
-echo "已安装 $tag 到 $BIN_DIR/skillctl"
+mv "$tmp" "$BIN_DIR/skills"
+echo "已安装 $tag 到 $BIN_DIR/skills"
 
 case ":$PATH:" in
 *":$BIN_DIR:"*) ;;
-*) echo "提示：把 $BIN_DIR 加入 PATH 后即可直接运行 skillctl" ;;
+*) echo "提示：把 $BIN_DIR 加入 PATH 后即可直接运行 skills" ;;
 esac

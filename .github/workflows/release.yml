@@ -21,12 +21,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.21"
+          go-version-file: go.mod
       - name: build
         run: |
           ext=""
           [ "${{ matrix.goos }}" = "windows" ] && ext=".exe"
-          out="skillctl-${{ matrix.goos }}-${{ matrix.goarch }}${ext}"
+          out="skills-${{ matrix.goos }}-${{ matrix.goarch }}${ext}"
           mkdir -p dist
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -trimpath \
@@ -34,7 +34,7 @@ jobs:
               -o "dist/$out" .
       - uses: actions/upload-artifact@v4
         with:
-          name: skillctl-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: skills-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
 
   release:
@@ -47,11 +47,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: checksums
-        run: cd dist && sha256sum skillctl-* > checksums.txt && cat checksums.txt
+        run: cd dist && sha256sum skills-* > checksums.txt && cat checksums.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/skillctl-*
+            dist/skills-*
             dist/checksums.txt
             install.sh
           generate_release_notes: true

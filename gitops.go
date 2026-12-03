@@ -22,17 +22,17 @@ type gitRunner struct {
 
 func newGitRunner() (*gitRunner, error) {
 	dir := ""
-	if env := os.Getenv("SKILLCTL_CACHE"); env != "" {
+	if env := os.Getenv("SKILLS_CACHE"); env != "" {
 		dir = filepath.Join(env, "mirrors")
 	} else {
 		base, err := os.UserCacheDir()
 		if err != nil {
 			return nil, err
 		}
-		dir = filepath.Join(base, "skillctl", "mirrors")
+		dir = filepath.Join(base, "skills", "mirrors")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		fallback := filepath.Join(os.TempDir(), "skillctl", "mirrors")
+		fallback := filepath.Join(os.TempDir(), "skills", "mirrors")
 		if err2 := os.MkdirAll(fallback, 0o755); err2 != nil {
 			return nil, fmt.Errorf("无法创建镜像缓存目录 %s: %v", dir, err)
 		}
@@ -243,11 +243,24 @@ func (g *gitRunner) archive(repo, commit, subPath, destDir string) error {
 			msg = err.Error()
 		}
 		if strings.Contains(msg, "not a valid object name") || strings.Contains(msg, "did not match") {
-			return fmt.Errorf("导出 %s@%s 失败: 上游路径 %q 不存在（可能被改名或删除），可用 skillctl add --path <新目录> 重新登记", repo, commit, subPath)
+			return fmt.Errorf("导出 %s@%s 失败: 上游路径 %q 不存在（可能被改名或删除），可用 skills add --path <新目录> 重新登记", repo, commit, subPath)
 		}
 		return fmt.Errorf("导出 %s@%s 失败: %s", repo, commit, msg)
 	}
 	return nil
+}
+
+// show 读取某个 commit 下的单个文件内容。
+func (g *gitRunner) show(repo, commit, subPath string) ([]byte, error) {
+	dir, err := g.sync(repo)
+	if err != nil {
+		return nil, err
+	}
+	out, err := runGit(dir, "show", commit+":"+subPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s@%s:%s 失败: %v", repo, commit, subPath, err)
+	}
+	return []byte(out), nil
 }
 
 // revCount 返回 from..to 之间的提交数。
