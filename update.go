@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 var errUpdateCancelled = errors.New("已取消")
@@ -24,6 +26,7 @@ func cmdUpdate(args []string) int {
 	migrate := fs.Bool("migrate", false, "把 vendor 条目转成 registry，并删除仓库副本（需确认）")
 	yes := fs.Bool("yes", false, "迁移时跳过确认")
 	check := fs.Bool("check", false, "只检查 lock 是否需要更新；有变化退出 1（不写文件）")
+	jobsFlag := fs.Int("jobs", 0, "并发数（默认自动，1~9）")
 	if !parseOrFail(fs, args) {
 		return 2
 	}
@@ -77,33 +80,54 @@ func cmdUpdate(args []string) int {
 		}
 	}
 
+	// 只有 registry / vendor 条目需要访问上游；builtin 在上一步已重建完。
+	progressTotal := 0
 	for _, i := range idxs {
-		e := &a.lock.Skills[i]
-		switch {
-		case e.builtin():
-			continue
-		case e.remote():
-			ch, uerr := a.updateRegistry(e, *to, noWrite, quiet)
-			if uerr != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, uerr)
-				failed = true
-				continue
-			}
-			if ch {
-				changed = true
-			}
-		default:
-			ch, uerr := a.updateVendor(e, *merge, *to, noWrite, quiet)
-			if uerr != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, uerr)
-				failed = true
-				continue
-			}
-			if ch {
-				changed = true
-			}
+		if !a.lock.Skills[i].builtin() {
+			progressTotal++
 		}
 	}
+	if !quiet {
+		fmt.Printf("仓库: %s\n", a.root)
+	}
+
+	jobs := resolveJobs(*jobsFlag, progressTotal)
+	sem := make(chan struct{}, jobs)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var started atomic.Int64
+	for _, i := range idxs {
+		if a.lock.Skills[i].builtin() {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			e := &a.lock.Skills[i]
+			if !quiet {
+				n := started.Add(1)
+				fmt.Fprintf(os.Stderr, "[%d/%d] %s（%s）\n", n, progressTotal, e.Name, sourceOf(*e))
+			}
+			var ch bool
+			var uerr error
+			if e.remote() {
+				ch, uerr = a.updateRegistry(e, *to, noWrite, quiet)
+			} else {
+				ch, uerr = a.updateVendor(e, *merge, *to, noWrite, quiet)
+			}
+			mu.Lock()
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, uerr)
+				failed = true
+			} else if ch {
+				changed = true
+			}
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
 
 	if changed && !noWrite {
 		if err := a.saveLock(); err != nil {
@@ -136,7 +160,7 @@ func cmdUpdate(args []string) int {
 		}
 	} else if !failed {
 		if changed {
-			fmt.Println("lock 已更新；用 git 提交，再运行 skills sync 部署")
+			fmt.Printf("lock 已更新，记得提交并推送：git add %s skills/ && git commit -m \"更新技能\" && git push\n", lockFileName)
 		} else {
 			fmt.Println("lock 没有变化")
 		}

@@ -11,11 +11,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // gitRunner 负责调用 git，并维护 bare 镜像缓存。
+// 同一个仓库的镜像操作由 repoLock 串行化（partial clone 的惰性取 blob
+// 不能并发跑）；不同仓库之间可以并行。
 type gitRunner struct {
-	cacheDir  string
+	cacheDir string
+
+	mu        sync.Mutex // 保护 repos / synced / tagsCache
+	repos     map[string]*sync.Mutex
 	synced    map[string]bool
 	tagsCache map[string]map[string][]string
 }
@@ -41,6 +47,7 @@ func newGitRunner() (*gitRunner, error) {
 	}
 	return &gitRunner{
 		cacheDir:  dir,
+		repos:     map[string]*sync.Mutex{},
 		synced:    map[string]bool{},
 		tagsCache: map[string]map[string][]string{},
 	}, nil
@@ -79,6 +86,19 @@ func (g *gitRunner) mirrorDir(repo string) string {
 	return filepath.Join(g.cacheDir, hex.EncodeToString(sum[:8])+".git")
 }
 
+// repoLock 返回仓库级互斥锁：同一仓库的 clone/fetch/archive 串行，
+// 不同仓库互不阻塞。
+func (g *gitRunner) repoLock(repo string) *sync.Mutex {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	mu, ok := g.repos[repo]
+	if !ok {
+		mu = &sync.Mutex{}
+		g.repos[repo] = mu
+	}
+	return mu
+}
+
 // ensureMirror 建立（或复用）bare 镜像，优先 blob 过滤以省流量。
 func (g *gitRunner) ensureMirror(repo string) (string, error) {
 	dir := g.mirrorDir(repo)
@@ -110,11 +130,22 @@ func (g *gitRunner) ensureMirror(repo string) (string, error) {
 
 // sync 拉取所有分支与 tag（每个 repo 每次进程只拉一次）。
 func (g *gitRunner) sync(repo string) (string, error) {
+	mu := g.repoLock(repo)
+	mu.Lock()
+	defer mu.Unlock()
+	return g.syncLocked(repo)
+}
+
+// syncLocked 与 sync 相同，但要求调用方已持有该 repo 的锁。
+func (g *gitRunner) syncLocked(repo string) (string, error) {
 	dir, err := g.ensureMirror(repo)
 	if err != nil {
 		return "", err
 	}
-	if g.synced[repo] {
+	g.mu.Lock()
+	done := g.synced[repo]
+	g.mu.Unlock()
+	if done {
 		return dir, nil
 	}
 	_, ferr := runGit(dir, "fetch", "--quiet", "origin",
@@ -127,7 +158,9 @@ func (g *gitRunner) sync(repo string) (string, error) {
 	if ferr != nil {
 		return "", fmt.Errorf("拉取 %s 失败: %v", repo, ferr)
 	}
+	g.mu.Lock()
 	g.synced[repo] = true
+	g.mu.Unlock()
 	return dir, nil
 }
 
@@ -166,7 +199,13 @@ func (g *gitRunner) lsRemote(repo, ref string) (sha, resolved string, err error)
 
 // tags 返回 commit SHA -> 标签列表。
 func (g *gitRunner) tags(repo string) (map[string][]string, error) {
-	if cached, ok := g.tagsCache[repo]; ok {
+	mu := g.repoLock(repo)
+	mu.Lock()
+	defer mu.Unlock()
+	g.mu.Lock()
+	cached, ok := g.tagsCache[repo]
+	g.mu.Unlock()
+	if ok {
 		return cached, nil
 	}
 	out, err := runGit("", "ls-remote", "--tags", repo)
@@ -198,13 +237,18 @@ func (g *gitRunner) tags(repo string) (map[string][]string, error) {
 	for sha := range res {
 		sort.Strings(res[sha])
 	}
+	g.mu.Lock()
 	g.tagsCache[repo] = res
+	g.mu.Unlock()
 	return res, nil
 }
 
 // archive 把 commit（或其子目录）导出为目录树。
 func (g *gitRunner) archive(repo, commit, subPath, destDir string) error {
-	dir, err := g.sync(repo)
+	mu := g.repoLock(repo)
+	mu.Lock()
+	defer mu.Unlock()
+	dir, err := g.syncLocked(repo)
 	if err != nil {
 		return err
 	}
@@ -252,7 +296,10 @@ func (g *gitRunner) archive(repo, commit, subPath, destDir string) error {
 
 // show 读取某个 commit 下的单个文件内容。
 func (g *gitRunner) show(repo, commit, subPath string) ([]byte, error) {
-	dir, err := g.sync(repo)
+	mu := g.repoLock(repo)
+	mu.Lock()
+	defer mu.Unlock()
+	dir, err := g.syncLocked(repo)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +312,10 @@ func (g *gitRunner) show(repo, commit, subPath string) ([]byte, error) {
 
 // revCount 返回 from..to 之间的提交数。
 func (g *gitRunner) revCount(repo, from, to, subPath string) (int, error) {
-	dir, err := g.sync(repo)
+	mu := g.repoLock(repo)
+	mu.Lock()
+	defer mu.Unlock()
+	dir, err := g.syncLocked(repo)
 	if err != nil {
 		return 0, err
 	}

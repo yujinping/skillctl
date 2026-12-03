@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 )
 
 // version 是默认版本号，须与最新 git tag 一致：go install 不经 ldflags，用的就是它；
@@ -15,8 +16,8 @@ const usageText = `skills — 技能同步（lock 入库、update 刷新、sync 
 
 用法:
   skills add    <技能> [--repo URL] [--registry URL] [--ref REF] [--path DIR] [--commit SHA] [--vendor] [--existing] [--force]
-  skills update [--dry-run] [--merge] [--to REF] [--migrate] [--yes] [--check] [技能...]
-  skills sync   [--dry-run] [--from URL] [--ref REF] [--dir DIR] [--config FILE]
+  skills update [--dry-run] [--merge] [--to REF] [--migrate] [--yes] [--check] [--jobs N] [技能...]
+  skills sync   [--dry-run] [--from URL] [--ref REF] [--dir DIR] [--config FILE] [--jobs N]
   skills version | help
 
 通用参数:
@@ -27,6 +28,8 @@ const usageText = `skills — 技能同步（lock 入库、update 刷新、sync 
   vendor 是仓库里的副本。update 只刷新 lock 与 vendor 副本，不碰安装目录；
   sync 只把 lock 强制部署到安装目录，遇到软链会删除软链并写入真实目录。
   作者机：add/update 后用 git 自己提交推送；消费机：sync 加 --from 或配置 [remote] repo。
+  update / sync 默认按 CPU 数自动并发（最多 9 路，--jobs 可显式指定 1~9），
+  进度按实际开始顺序打到 stderr。
 `
 
 func main() {
@@ -57,6 +60,29 @@ func run(args []string) int {
 		fmt.Print(usageText)
 		return 2
 	}
+}
+
+// 并发数：不指定时按 CPU 数自动取，上限 9；显式 --jobs 时夹在 1~9。
+const maxJobs = 9
+
+func resolveJobs(flagVal, tasks int) int {
+	if tasks < 1 {
+		return 1
+	}
+	jobs := flagVal
+	if jobs <= 0 {
+		jobs = runtime.NumCPU()
+	}
+	if jobs < 1 {
+		jobs = 1
+	}
+	if jobs > maxJobs {
+		jobs = maxJobs
+	}
+	if jobs > tasks {
+		jobs = tasks
+	}
+	return jobs
 }
 
 // commonFlags 注册所有子命令共用的参数。

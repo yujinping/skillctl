@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type app struct {
 	lock     *Lock
 	lockPath string
 	git      *gitRunner
+	tempMu   sync.Mutex
 	temps    []string
 }
 
@@ -45,10 +47,13 @@ func newApp(rootFlag string) (*app, error) {
 }
 
 func (a *app) close() {
-	for _, dir := range a.temps {
+	a.tempMu.Lock()
+	temps := a.temps
+	a.temps = nil
+	a.tempMu.Unlock()
+	for _, dir := range temps {
 		_ = os.RemoveAll(dir)
 	}
-	a.temps = nil
 }
 
 func (a *app) dest(name string) string {
@@ -60,7 +65,9 @@ func (a *app) tempDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	a.tempMu.Lock()
 	a.temps = append(a.temps, dir)
+	a.tempMu.Unlock()
 	return dir, nil
 }
 

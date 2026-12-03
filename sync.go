@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 )
 
 type syncItem struct {
@@ -25,6 +27,7 @@ func cmdSync(args []string) int {
 	dir := fs.String("dir", "", "安装目录（默认配置 [install].dir）")
 	cfgPath := fs.String("config", "", "配置文件（默认仓库 config 或 ~/.config/skills/config.toml）")
 	dry := fs.Bool("dry-run", false, "只显示计划，不改文件")
+	jobsFlag := fs.Int("jobs", 0, "并发数（默认自动，1~9）")
 	if !parseOrFail(fs, args) {
 		return 2
 	}
@@ -95,6 +98,7 @@ func cmdSync(args []string) int {
 	}
 
 	temps := []string{}
+	var tempsMu sync.Mutex
 	defer func() {
 		for _, d := range temps {
 			_ = os.RemoveAll(d)
@@ -105,7 +109,9 @@ func cmdSync(args []string) int {
 		if terr != nil {
 			return "", terr
 		}
+		tempsMu.Lock()
 		temps = append(temps, d)
+		tempsMu.Unlock()
 		return d, nil
 	}
 
@@ -130,8 +136,15 @@ func cmdSync(args []string) int {
 		plan = a.lock.Skills
 	}
 
-	results := make([]syncItem, 0, len(plan))
-	failed := false
+	// 先亮出来源和安装目录：拉取/解包可能耗时几十秒，否则看起来像卡死。
+	if !*jsonOut {
+		if remoteMode {
+			fmt.Printf("同步来源: %s@%s (%s)\n", repo, refVal, shortSHA(remoteCommit))
+		} else if a != nil {
+			fmt.Printf("同步来源: 本地仓库 %s\n", a.root)
+		}
+		fmt.Printf("安装目录: %s\n", installDir)
+	}
 
 	if !*dry {
 		converted, cerr := ensureRealInstallDir(installDir)
@@ -145,7 +158,8 @@ func cmdSync(args []string) int {
 		fmt.Printf("安装目录: %s 是软链，将删除软链并写真实目录\n", installDir)
 	}
 
-	for _, e := range plan {
+	jobs := resolveJobs(*jobsFlag, len(plan))
+	runOne := func(e Entry) syncItem {
 		item := syncItem{Name: e.Name, Source: sourceOf(e), Action: "installed"}
 		target := filepath.Join(installDir, e.Name)
 		if *dry {
@@ -154,90 +168,88 @@ func cmdSync(args []string) int {
 			if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 				item.Detail = "将删除软链并写入真实目录: " + target
 			}
-			results = append(results, item)
-			continue
+			return item
 		}
-
+		failOne := func(err error) syncItem {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
+			item.Action = "error"
+			item.Detail = err.Error()
+			return item
+		}
 		var src string
 		switch {
 		case e.remote():
 			tmp, terr := newTemp()
 			if terr != nil {
-				return fail(terr)
+				return failOne(terr)
 			}
 			if err := g.archive(e.Repo, e.Commit, e.Path, tmp); err != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-				item.Action = "error"
-				item.Detail = err.Error()
-				failed = true
-				results = append(results, item)
-				continue
+				return failOne(err)
 			}
 			if err := verifyTree(tmp, e); err != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-				item.Action = "error"
-				item.Detail = err.Error()
-				failed = true
-				results = append(results, item)
-				continue
+				return failOne(err)
 			}
 			src = tmp
 		case remoteMode:
 			tmp, terr := newTemp()
 			if terr != nil {
-				return fail(terr)
+				return failOne(terr)
 			}
 			if err := g.archive(repo, remoteCommit, e.Path, tmp); err != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-				item.Action = "error"
-				item.Detail = err.Error()
-				failed = true
-				results = append(results, item)
-				continue
+				return failOne(err)
 			}
 			if e.builtin() {
 				if err := verifyTree(tmp, e); err != nil {
-					fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-					item.Action = "error"
-					item.Detail = err.Error()
-					failed = true
-					results = append(results, item)
-					continue
+					return failOne(err)
 				}
 			}
 			src = tmp
 		default:
 			src = a.dest(e.Name)
 			if !isDir(src) {
-				err := fmt.Errorf("源目录不存在: %s（先运行 skills update 修复 builtin，或检查 vendor 目录）", src)
-				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-				item.Action = "error"
-				item.Detail = err.Error()
-				failed = true
-				results = append(results, item)
-				continue
+				return failOne(fmt.Errorf("源目录不存在: %s（先运行 skills update 修复 builtin，或检查 vendor 目录）", src))
 			}
 			if e.builtin() {
 				if err := verifyTree(src, e); err != nil {
-					fmt.Fprintf(os.Stderr, "%s: %v（先运行 skills update）\n", e.Name, err)
-					item.Action = "error"
-					item.Detail = err.Error()
-					failed = true
-					results = append(results, item)
-					continue
+					return failOne(fmt.Errorf("%v（先运行 skills update）", err))
 				}
 			}
 		}
-
 		if err := replaceDir(target, src); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", e.Name, err)
-			item.Action = "error"
-			item.Detail = err.Error()
-			failed = true
-			results = append(results, item)
-			continue
+			return failOne(err)
 		}
-		results = append(results, item)
+		return item
+	}
+
+	results := make([]syncItem, len(plan))
+	if *dry {
+		for i, e := range plan {
+			results[i] = runOne(e)
+		}
+	} else {
+		var wg sync.WaitGroup
+		var started atomic.Int64
+		sem := make(chan struct{}, jobs)
+		for i, e := range plan {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, e Entry) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if !*jsonOut {
+					n := started.Add(1)
+					fmt.Fprintf(os.Stderr, "[%d/%d] %s（%s）\n", n, len(plan), e.Name, sourceOf(e))
+				}
+				results[i] = runOne(e)
+			}(i, e)
+		}
+		wg.Wait()
+	}
+	failed := false
+	for _, r := range results {
+		if r.Action == "error" {
+			failed = true
+		}
 	}
 
 	if *jsonOut {
@@ -251,6 +263,7 @@ func cmdSync(args []string) int {
 			Skills     []syncItem `json:"skills"`
 		}{syncMode(remoteMode), repo, refVal, remoteCommit, installDir, *dry, results})
 	} else {
+		installed := 0
 		for _, r := range results {
 			switch r.Action {
 			case "planned":
@@ -258,11 +271,16 @@ func cmdSync(args []string) int {
 			case "error":
 				fmt.Printf("%s: 失败 %s\n", r.Name, r.Detail)
 			default:
-				fmt.Printf("%s: 已安装（%s）\n", r.Name, r.Source)
+				installed++
 			}
 		}
 		if !*dry {
-			fmt.Printf("\n共 %d 个技能，安装目录 %s\n", len(results), installDir)
+			if installed > 0 {
+				fmt.Printf("已安装 %d 个技能，安装目录 %s\n", installed, installDir)
+			}
+			if failed {
+				fmt.Printf("失败 %d 个，见上方错误；修好后重跑 skills sync\n", len(results)-installed)
+			}
 		}
 	}
 	if failed {
